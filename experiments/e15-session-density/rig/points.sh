@@ -156,6 +156,9 @@ e15_point() {
     E15_P_IMAGE_MB=1536
     E15_P_FALLBACK=0
     E15_P_PROBE_CAP_MS=120000
+    # E17d's corpus runs three classes; the rest of the library is not this point's, and a probe of
+    # one plans calls the corpus never has (E17D-D2).
+    E15_P_PROBE_CLASSES="py_requery py_refit py_short"
     ;;
   *) return 1 ;;
   esac
@@ -176,6 +179,7 @@ e15_point() {
   E15_P_SETTINGS+=" image_mb=$E15_P_IMAGE_MB dataset_mib=$E15_P_DATASET_MIB dataset_seed=$E15_P_DATASET_SEED"
   E15_P_SETTINGS+=" scan_classes=$E15_P_SCAN_CLASSES scan_cmd=$E15_P_SCAN_CMD"
   [ -z "${E15_P_PROBE_CAP_MS:-}" ] || E15_P_SETTINGS+=" probe_cap_ms=$E15_P_PROBE_CAP_MS"
+  [ -z "${E15_P_PROBE_CLASSES:-}" ] || E15_P_SETTINGS+=" probe_classes=${E15_P_PROBE_CLASSES// /,}"
 }
 
 # e15_is_squeeze POINT: one of the E17b squeeze points (their rungs take E15_SQUEEZE_MEMMAX_MB; their ladder stops
