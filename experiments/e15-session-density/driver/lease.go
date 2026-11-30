@@ -208,6 +208,10 @@ type leaseSession struct {
 	seen     map[[2]any]bool // (at_unix_ms, state) of every event already recorded
 	checked  bool            // the session's first call that ran an Exec has been judged (E17B-R30)
 	notLease bool            // that call carried no start event
+	// l2Server: the level-2 server has been started in this session's CURRENT lease (E17D-D3). A
+	// restart's kind follows it, not the call's own events: a lease often starts on an earlier call
+	// that is not the client's (a py_short), and its server has never been started either.
+	l2Server bool
 	// configRefused is the first configuration refusal the session saw (configRefusal; E17B-R42), "" when none.
 	configRefused string
 }

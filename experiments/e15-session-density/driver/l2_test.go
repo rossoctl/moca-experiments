@@ -276,3 +276,27 @@ func TestProcessEventsAndTheLeaseTailTable(t *testing.T) {
 		t.Fatalf("lease-tail pending's processes %+v / %+v", row.PendingProcesses, row.PendingTracked)
 	}
 }
+
+// E17D-D3: a lease often starts on a call that is not the client's (here a py_short), so the first
+// client call finds a live lease that has never had a server. That is cold, not lost: at N = 128 the
+// old rule labelled every session's first client call server_lost (137 of 1381 re-queries).
+func TestL2RestartKindColdWhenTheLeaseStartedOnAnotherCall(t *testing.T) {
+	client, lr := newLeaseRelay(t)
+	g := &guest{}
+	lr.execEnd = g.end
+	lr.execEvents = startsOnFirst
+	res, _, _ := leaseRun(t, l2Cfg(true), []Session{sess("s", "u", 20, "py_short", "py_requery", "py_requery")}, l2Lib(), client)
+	if res.err != nil || len(res.calls) != 3 {
+		t.Fatalf("err %v, %d calls", res.err, len(res.calls))
+	}
+	if c := res.calls[0]; c.Restart {
+		t.Fatalf("a py_short never restarts: %+v", c)
+	}
+	c := res.calls[1]
+	if !c.Restart || c.RestartKind != "lease_cold" {
+		t.Fatalf("the first client call on a lease a py_short started is lease_cold: %+v", c)
+	}
+	if c.ProcessList != nil {
+		t.Fatalf("a lease-cold restart lists nothing: %+v", c.ProcessList)
+	}
+}

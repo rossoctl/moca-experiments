@@ -8,9 +8,9 @@ package main
 // exit 3 the driver starts the server as a tracked process (process_start: command l2ServerCmd, cwd l2ServerCwd, name
 // l2ServerName) and re-runs the call's plan with the client's --wait 60, so the client waits for the server's pong.
 // The call is then a restart: its observed time runs from the first send and includes the start; start_ms is the
-// start's own time. restart_kind is lease_cold when the call's first Exec started a new lease (the session's first
-// call, or a lease that ended since the last one), else server_lost (the lease was live but its server did not
-// answer: an OOM kill or a crash); a server-lost restart sends process_list first and keeps the table it answers
+// start's own time. restart_kind is lease_cold when no level-2 server has been started in the session's current
+// lease (a lease that started on this call, or on an earlier one that was not the client's, e.g. a py_short),
+// else server_lost (a server was started in this lease and no longer answers: an OOM kill or a crash); a server-lost restart sends process_list first and keeps the table it answers
 // (process_list), since the start would drop the exited entry. A second exit 3, or a start that fails, fails the call
 // with cause l2_server_unavailable. Without --l2-restart no process kind is ever sent.
 
@@ -44,6 +44,16 @@ func l2Restart(plan []Planned, res execResult) bool {
 	}
 	k, rc, ok := failedFromExit(*res.exit, res.stderr)
 	return ok && rc != nil && *rc == l2NoServerExit && k < len(plan) && strings.Contains(plan[k].Cmd, l2ClientProgram)
+}
+
+// planHasClient reports whether plan runs the level-2 client (a re-query or a refit).
+func planHasClient(plan []Planned) bool {
+	for _, p := range plan {
+		if strings.Contains(p.Cmd, l2ClientProgram) {
+			return true
+		}
+	}
+	return false
 }
 
 // l2WaitPlan is plan with --wait 60 on every client step: the re-run after a start.
@@ -90,7 +100,10 @@ type l2Outcome struct {
 func (r *Replayer) l2RestartCall(ctx context.Context, ls *leaseSession, key, class string, plan []Planned, first execResult, timeoutS uint32, keep bool) l2Outcome {
 	o := l2Outcome{kind: restartServerLost, plan: plan, events: append([]leaseEvent(nil), first.events...)}
 	if hasStart(first.events) {
-		o.kind = restartLeaseCold
+		ls.l2Server = false // a new lease: whatever served the last one is gone
+	}
+	if !ls.l2Server {
+		o.kind = restartLeaseCold // no server has been started in this lease: the client never had one
 	}
 	if o.kind == restartServerLost {
 		if lst, err := r.execProcess(ctx, ls, key, pb.ExecKind_EXEC_KIND_PROCESS_LIST); err == nil {
@@ -108,6 +121,7 @@ func (r *Replayer) l2RestartCall(ctx context.Context, ls *leaseSession, key, cla
 		return o
 	}
 	o.execs++
+	ls.l2Server = true
 	o.events = append(o.events, st.events...)
 	switch {
 	case st.cause != "":

@@ -543,7 +543,11 @@ func (r *Replayer) runCallIn(ctx context.Context, key string, s Session, c Call,
 	last := time.Now()
 	rec.Execs = 1
 	// E17d (--l2-restart): the level-2 client found no server (exit 3); start it and re-run (l2.go).
+	// A client call that found one says so: the lease has a server, whoever started it (E17D-D3).
 	var l2 *l2Outcome
+	if ls != nil && r.cfg.Lease.L2Restart && planHasClient(plan) && !l2Restart(plan, res) {
+		ls.l2Server = true
+	}
 	if ls != nil && r.cfg.Lease.L2Restart && l2Restart(plan, res) {
 		o := r.l2RestartCall(ctx, ls, key, c.Class, plan, res, timeoutS, keep)
 		l2 = &o
