@@ -85,6 +85,26 @@ def prev_end_reason(c, first_call):
     return "first" if (c.get("first_lease") or c.get("call") == first_call) else None
 
 
+def effective_kind(c):
+    """The restart's kind as the record supports it (E17D-D3): the driver starts out server_lost and sends
+    process_list before the start. An empty table means no server was ever started in that lease, which is
+    cold, whatever the driver's lease-start bookkeeping saw (a start event can arrive on a later response);
+    a table with any entry, running or exited, is the server-lost evidence. No table at all (an older
+    record, or the list failed) keeps the driver's word."""
+    kind = c.get("restart_kind")
+    if kind != "server_lost":
+        return kind
+    text = (c.get("process_list") or "").strip()
+    if not text:
+        return kind
+    try:
+        t = json.loads(text)
+    except ValueError:
+        return kind
+    procs = t if isinstance(t, list) else (t.get("processes") or [])
+    return "lease_cold" if not procs else kind
+
+
 def restarts(calls):
     first = {}
     for c in calls:
@@ -94,8 +114,9 @@ def restarts(calls):
     for c in sorted(calls, key=lambda c: (str(c.get("session")), c.get("call"))):
         if not c.get("restart"):
             continue
-        kind = c.get("restart_kind")
+        kind = effective_kind(c)
         rs.append({"session": c.get("session"), "call": c.get("call"), "class": c.get("class"), "kind": kind,
+                   "driver_kind": c.get("restart_kind"),
                    "observed_ms": c.get("observed_ms"), "start_ms": c.get("start_ms"), "status": c.get("status"),
                    "cause": c.get("cause"), "in_window": bool(c.get("in_window")),
                    "prev_end_reason": prev_end_reason(c, first[c.get("session")]) if kind == "lease_cold" else None})
@@ -123,7 +144,7 @@ def server_lost_rate(d, calls):
     rows, _ = WL.join(d)
     cm = {(c.get("session"), c.get("call")): c for c in calls}
     live = [r for r in rows if r["class"] == REQUERY and r["in_window"] and r["warm"] is True]
-    lost = sum((cm.get((r["session"], r["call"])) or {}).get("restart_kind") == "server_lost" for r in live)
+    lost = sum(effective_kind(cm.get((r["session"], r["call"])) or {}) == "server_lost" for r in live)
     return {"server_lost": lost, "live_requeries": len(live), "rate": (lost / float(len(live))) if live else None}
 
 

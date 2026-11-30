@@ -297,3 +297,17 @@ def test_cli_writes_level2_json(tmp_path):
     L2.main([d, "--paired", l1_rung(tmp_path)])
     out = json.load(open(os.path.join(d, "level2.json")))
     assert out["arm"] == "ship-300-l2" and out["restarts"]["total"] == 3
+
+
+def test_effective_kind_reads_the_process_table():
+    # E17D-D3: the driver starts out server_lost; an empty table before the start proves no server was
+    # ever started in that lease, so the restart is cold. A table with an exited or killed entry is lost.
+    running = json.dumps({"processes": [dict(L2SRV[0], state="killed", code=9)]})
+    assert L2.effective_kind({"restart_kind": "server_lost", "process_list": "[]"}) == "lease_cold"
+    assert L2.effective_kind({"restart_kind": "server_lost", "process_list": json.dumps([])}) == "lease_cold"
+    assert L2.effective_kind({"restart_kind": "server_lost", "process_list": running}) == "server_lost"
+    assert L2.effective_kind({"restart_kind": "server_lost", "process_list": json.dumps([{"name": "l2srv", "state": "exited", "code": 1}])}) == "server_lost"
+    # No table, or no kind, keeps the driver's word.
+    assert L2.effective_kind({"restart_kind": "server_lost"}) == "server_lost"
+    assert L2.effective_kind({"restart_kind": "lease_cold", "process_list": "[]"}) == "lease_cold"
+    assert L2.effective_kind({}) is None
