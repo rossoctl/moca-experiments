@@ -14,7 +14,7 @@
 #      build, which the E17b profile skips; E17C=1: sbx ship-300 ship-300-nd, E17c's arms; E17D=1: sbx ship-300
 #      ship-300-l2 at point pycache-l2, E17d's arms and point, PLAN-E17D Task 9)
 #      (other E15_* environment passes through to rung.sh; E15_RUNG overrides the rung command)
-#   2. the sbx rung: every py_analyze call (E17D=1: py_requery, pycache-l2 has no py_analyze) in calls.jsonl has status
+#   2. the sbx rung: every call of the check class (py_analyze; E17D=1: py_requery, pycache-l2 has no py_analyze) in calls.jsonl has status
 #      ok and exit 0, except a call
 #      the run's end cut (cause cut_at_end: not a failure, experiments/e15-session-density/driver/exec.go), and at least one
 #      completed (not cut) py_analyze call exists.

@@ -690,6 +690,10 @@ p = {
     "drift_basis": "$E15_DRIFT_BASIS",
     "corpus": "$CORPUS", "corpus_sha256": sha("$CORPUS"), "H_s": report.get("H_s"),
     "corpus_exclude": report.get("exclude"), "corpus_mean_span_min": report["table"]["mean_span_min"],
+    # E17d (PR #41 review): the corpus's durations are each call's send offset; recorded so a rung
+    # says whether its corpus was calibrated or a placeholder.
+    **({"corpus_durations_ms": report.get("durations_ms"),
+        "corpus_l2_durations_from": report.get("l2_durations_from")} if $e17d_rec else {}),
     "library_sha256": sha("$LIBRARY"),
     "template_sha256": readf("$E15_STATE/$E15_P_TEMPLATE_STAMP"),
     "template": "$TEMPLATE", "workspace_image_mb": $E15_P_IMAGE_MB,

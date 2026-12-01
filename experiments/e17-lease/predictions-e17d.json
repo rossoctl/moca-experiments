@@ -172,5 +172,11 @@
     "missing": "a criterion with a missing input is null, not a pass; top-level pass null if any is null"
   },
   "sealedAt": "2026-11-30",
-  "sealNote": "Sealed with the user on 2026-11-30, as drafted. The user also accepted the corpus decision: the measured rungs run on pycache-l2 9f03cdd6 with the generator's placeholder l2 durations (E17D-D4), not regenerated with the calibration's measured ones."
+  "sealNote": "Sealed with the user on 2026-11-30, as drafted. The user also accepted the corpus decision: the measured rungs run on pycache-l2 9f03cdd6 with the generator's placeholder l2 durations (E17D-D4), not regenerated with the calibration's measured ones. The seal also records corpus.placeholder_l2_durations_accepted, which chain-e17d.sh's corpus gate reads (PR #41 review: a placeholder corpus cannot pass silently).",
+  "corpus": {
+    "sha256": "9f03cdd6638486f40ee4149fa08c49b693fc402bd06a565664c8d1634d081ad0",
+    "placeholder_l2_durations_accepted": true,
+    "accepted_by": "seal 2026-11-30 (user; deviation E17D-D4)",
+    "note": "chain-e17d.sh's corpus gate refuses a placeholder pycache-l2 corpus unless this is true; the corpus's durations are each call's send offset (PR #41 review)."
+  }
 }

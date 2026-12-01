@@ -478,6 +478,11 @@ run_cmd() {
 
 rc=0
 echo "E17D chain START $(date -u +%FT%TZ) src $(cat "$E15_ROOT/src/COMMIT" 2>/dev/null || echo unknown) pin $E15_MOCA_PIN predictions $(seal_state)"
+# The corpus's durations are each call's send offset, so a placeholder pycache-l2 corpus replays
+# pycache's planned work inside level 2 (PR #41 review). Refused unless the seal accepted it.
+gate_out=$(python3 "$E17D_ANALYSIS/corpus_gate.py" "$E15_ROOT/corpora/pycache-l2/corpus-report.json" \
+  "$PREDICTIONS" 2>&1) || die "$gate_out"
+printf 'E17D %s\n' "$gate_out"
 for i in $(seq "$first" "$last"); do
   st=${STAGES[$i]}
   STAGE=$(s_name "$st")

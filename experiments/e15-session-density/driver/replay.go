@@ -554,11 +554,10 @@ func (r *Replayer) runCallIn(ctx context.Context, key string, s Session, c Call,
 		last = time.Now()
 		rec.Execs += o.execs
 		rec.Restart, rec.RestartKind, rec.StartMs, rec.ProcessList = true, o.kind, &o.startMs, o.list
-		refused := res.refused
 		if o.finalRan {
-			res, plan = o.final, o.plan
+			res, plan = o.final, o.plan // the re-run's result, its refusal included (PR #41 review)
 		}
-		res.events, res.refused = o.events, refused
+		res.events = o.events
 	}
 	if keep {
 		out := string(res.stdout)

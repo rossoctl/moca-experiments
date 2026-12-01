@@ -106,6 +106,13 @@ PY
 printf 'import os, sys\na = sys.argv[1:]\nos.makedirs(a[a.index("--out") + 1], exist_ok=True)\n' >"$TMP/an/latency_report.py"
 printf 'import os, sys\na = sys.argv[1:]\nopen(os.environ["ALOG"], "a").write("verdict_e17d %%s\\n" %% " ".join(a))\nopen(a[a.index("--out") + 1], "w").write("{}")\n' >"$TMP/an/verdict_e17d.py"
 
+# The corpus gate (PR #41 review): the chain runs the real analysis/corpus_gate.py against the staged
+# corpus's report and the staged predictions. A measured report passes; a placeholder one needs the seal.
+cp "$RIG/../analysis/corpus_gate.py" "$TMP/an/"
+mkdir -p "$T/corpora/pycache-l2"
+measured_corpus() { printf '{"l2_durations_from": {"file": "l2cal.json", "sha256": "x"}, "durations_ms": {"py_requery": 8069}}\n' >"$T/corpora/pycache-l2/corpus-report.json"; }
+placeholder_corpus() { printf '{"l2_durations_from": null, "durations_ms": {"py_requery": 6500, "py_refit": 17400}}\n' >"$T/corpora/pycache-l2/corpus-report.json"; }
+measured_corpus
 seal() { # SEALED [EXTRA JSON FIELDS]
   printf '{"sealed": %s, "n_load": 96, "min_seeds": 4, "min_warm": 20%s}\n' "$1" "${2:-}" >"$PRED"
 }
@@ -221,3 +228,15 @@ check "preflight: a rung from another moca commit under the arm refuses the stag
 echo
 if [ "$fails" -eq 0 ]; then echo "chain-e17d.test.sh: all checks passed"; else echo "chain-e17d.test.sh: $fails FAILED"; fi
 exit "$([ "$fails" -eq 0 ] && echo 0 || echo 1)"
+
+# --- the corpus gate (PR #41 review) ------------------------------------------------------------------------------
+reset
+seal true ',"corpus": {"placeholder_l2_durations_accepted": true, "accepted_by": "test"}'
+check "corpus gate: a placeholder corpus refuses the chain, naming the fix" \
+  "$(placeholder_corpus; c=$(chain -- --from smoke --to smoke); echo "$c/$(grep -c 'corpus-gate refused' "$TMP/c.out")/$(grep -c -- '--l2-durations-from' "$TMP/c.out")")" "1/1/1"
+check "corpus gate: the sealed acceptance lets a placeholder corpus run" \
+  "$(seal true ',"corpus": {"placeholder_l2_durations_accepted": true}'; chain -- --from smoke --to smoke)" "0"
+check "corpus gate: a measured corpus runs without any acceptance" \
+  "$(seal true; measured_corpus; chain -- --from smoke --to smoke)" "0"
+check "corpus gate: --list needs no corpus at all" \
+  "$(rm -rf "$T/corpora"; chain -- --list)" "0"

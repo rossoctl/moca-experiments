@@ -300,3 +300,33 @@ func TestL2RestartKindColdWhenTheLeaseStartedOnAnotherCall(t *testing.T) {
 		t.Fatalf("a lease-cold restart lists nothing: %+v", c.ProcessList)
 	}
 }
+
+// PR #41 review: the re-run's refusal must survive. A restarting first Exec is never refused (l2Restart
+// requires no cause), so the re-run's refusal is the only one such a call can carry; discarding it hid
+// a mode or config refusal from warmcold_lease's config_refusals and the chain's stop.
+func TestL2RestartKeepsTheRerunsRefusal(t *testing.T) {
+	client, lr := newLeaseRelay(t)
+	g := &guest{clientExit: func(run int, up bool) int32 {
+		if run == 0 { // the first client call: no server, so a restart starts one
+			return 3
+		}
+		return 0
+	}}
+	lr.execEnd = g.end
+	lr.execEvents = startsOnFirst
+	// Execs of the key, 0-based: 0 the client, 1 process_start, 2 the client with --wait 60.
+	lr.execError = func(_ string, n int) string {
+		if n == 2 {
+			return "stale_mode: the sandbox's mode changed at epoch 2"
+		}
+		return ""
+	}
+	res, _, _ := leaseRun(t, l2Cfg(true), []Session{sess("s", "u", 20, "py_requery", "py_requery", "py_short")}, l2Lib(), client)
+	if res.err != nil || len(res.calls) != 3 {
+		t.Fatalf("err %v, %d calls", res.err, len(res.calls))
+	}
+	c := res.calls[0]
+	if c.Refused != "stale-mode" { // refusalOf normalises the worker's stale_mode message
+		t.Fatalf("the re-run's refusal is not recorded: refused=%q cause=%q", c.Refused, c.Cause)
+	}
+}
