@@ -569,6 +569,8 @@ every Exec token the driver mints, and the relay's process-kind gate reads that 
 - **Point `squeeze-l2`:** `pycache-l2` under E17b's squeeze (`E17B_SQUEEZE_MEMMAX_MB` 24576, budget 16 GiB), at
   `ship-300` and `ship-300-l2` only. It climbs N until refusals start.
 - **Configuration:** §6 and §13.2 unchanged, plus `SH_LEASE_MAX_PROCESSES` at the default 4 (one is used).
+  `library.json` carries the level-2 classes too, the file every pycache point uses: a re-run of an
+  E17b or E17c rung records a different `library_sha256`, though nothing those corpora call changes.
 
 ### 14.3 Readings
 
@@ -627,7 +629,7 @@ Drafted here. The numbers, and each minimum count, are fixed at the seal, after 
   N = 128 was 0.90), and they are reported beside `ship-300`'s cold share.
 
 - **L2d.** At every rung, every judged end (reading 4) has exactly one notice naming `l2srv`, and no
-  `lease end sync` line.
+  `lease end sync` line. (A seal that leaves N = 1 ungated drops it there too; this one gates it.)
 
 Reported, not gated: the level-2 charge, the restart costs, `squeeze-l2`'s refusal and reclaim points (level 2 is
 expected to fit fewer sessions than level 1: a server's working set is charged, not reclaimed), and `py_short` at
