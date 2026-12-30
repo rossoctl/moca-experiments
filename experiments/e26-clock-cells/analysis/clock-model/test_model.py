@@ -1,0 +1,246 @@
+"""Tests for M, the clock-aware model (fit.py, predict.py, planned.py). Stdlib and pytest only, no rig, no corpus."""
+import builtins
+import inspect
+import io
+import json
+import os
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fit as F  # noqa: E402
+import planned as PL  # noqa: E402
+import predict as P  # noqa: E402
+
+CORES = 48
+TRUE = {"a": 1.08, "b": 0.35, "f1": 3800.0, "c": 9.5, "d": 7.0, "g0": 0.12, "s": 2.4, "knee": 0.71}
+FULL = {"cores": 48, "mem_total_mib": 386535.0, "pin_mhz": None, "smt": True, "warmup_s": 1200}
+AB = [128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024]
+
+
+def g_true(occ):
+    return TRUE["g0"] + TRUE["s"] * max(0.0, occ - TRUE["knee"])
+
+
+def synthetic_rows():
+    """A, B and C rows from known a, b, c, d (busy and calls varied apart, so they separate), and A' rows on the
+    known hinge. Noise-free: the fit must give the parameters back."""
+    rows = []
+    for k, (busy, calls) in enumerate([(6, 2.5), (10, 9), (14, 4), (18, 13), (22, 6), (26, 17), (30, 8),
+                                       (34, 3), (38, 11), (42, 5), (8, 16), (12, 18)]):
+        active = TRUE["a"] * busy + TRUE["b"] * calls
+        occ = active / CORES
+        mhz = TRUE["f1"] - TRUE["c"] * active - TRUE["d"] * calls
+        rows.append({"cell": "ABC"[k % 3], "arm": "e24-resident", "n": 100 + k, "seed": 1,
+                     "planned_busy": busy, "planned_calls_s": calls, "calls_per_s": calls,
+                     "core_occ_lo": occ - 0.01, "core_occ_hi": occ + 0.01, "busy_mhz": mhz,
+                     "worst_p95_rule4": None})
+    for k, occ in enumerate([0.30, 0.38, 0.45, 0.52, 0.60, 0.66, 0.74, 0.78, 0.82, 0.86, 0.90]):
+        rows.append({"cell": "Ap", "arm": "e24-sbx", "n": 200 + k, "seed": 1, "core_occ_lo": occ - 0.02,
+                     "core_occ_hi": occ + 0.02, "busy_mhz": 2699, "calls_per_s": 5.0,
+                     "worst_p95_rule4": 1.0 + g_true(occ)})
+    return rows
+
+
+def flat_cache(cores_ps=0.0896, calls_ps=0.0239):
+    """A planned-input cache with one point, every warm-up and seed alike."""
+    entry = {"cores_per_session": cores_ps, "calls_per_s_per_session": calls_ps,
+             "lease_cold_per_s_per_session": 0.0}
+    return {"points": {"default": {"warmups": {"1200": {"1": entry, "2": entry, "3": entry}}},
+                       "pin2700": {"same_as": "default"}}}
+
+
+def test_fit_recovers_synthetic_parameters():
+    p = F.fit(synthetic_rows())
+    got = {"a": p["occupancy"]["a"], "b": p["occupancy"]["b"], "f1": p["clock"]["f1"], "c": p["clock"]["c"],
+           "d": p["clock"]["d"], "g0": p["sharing"]["g0"], "s": p["sharing"]["s"], "knee": p["sharing"]["knee"]}
+    for k, v in TRUE.items():
+        assert got[k] == pytest.approx(v, rel=0.01), k
+
+
+def test_fit_ignores_rows_outside_its_cells():
+    rows = synthetic_rows()
+    wild = dict(rows[0], cell="Ap", worst_p95_rule4=9.0, core_occ_lo=0.5, core_occ_hi=0.5)
+    wild_abc = dict(rows[0], cell="T", busy_mhz=100.0)  # a cell M is not fitted on
+    p = F.fit(rows + [wild_abc])
+    assert p["clock"]["f1"] == pytest.approx(TRUE["f1"], rel=0.01)
+    assert p["sharing"]["rows"] == 11 and F.fit(rows + [wild])["sharing"]["rows"] == 12
+
+
+def params_true():
+    return {"cores": CORES,
+            "occupancy": {"a": TRUE["a"], "b": TRUE["b"]},
+            "clock": {"f1": TRUE["f1"], "c": TRUE["c"], "d": TRUE["d"]},
+            "sharing": {"g0": TRUE["g0"], "s": TRUE["s"], "knee": TRUE["knee"]}}
+
+
+MEASURED = {"busy_mhz", "host_cpu_pct", "core_occ_lo", "core_occ_hi", "psi_cpu_mean", "slice_cores", "calls_per_s",
+            "short_share", "worst_p95_rule4", "holds", "counted", "dir", "ts_src", "ts_busy_pct", "ts_bzy_mhz",
+            "ts_c1_pct", "ts_c1e_pct", "ts_c6_pct"}
+
+
+def test_predict_uses_planned_inputs_only(monkeypatch):
+    sig = inspect.signature(P.predict)
+    positional = [n for n, q in sig.parameters.items() if q.kind is not q.KEYWORD_ONLY]
+    assert positional == ["params", "point", "arm", "ladder", "host"]
+    # keyword-only: the planned-input cache and E24's sealed memory per session (for tests); neither is a rung's counter
+    assert [n for n, q in sig.parameters.items() if q.kind is q.KEYWORD_ONLY] == ["planned", "mem_per_session"]
+    assert not MEASURED & set(sig.parameters)
+    # params carries coefficients only: no fitted row, no measured column, survives a JSON round trip
+    params = json.loads(json.dumps(params_true()))
+
+    opened = []
+    real_open, real_io_open = builtins.open, io.open
+
+    def spy(file, *a, **k):
+        opened.append(os.fspath(file) if not isinstance(file, int) else str(file))
+        return real_open(file, *a, **k)
+
+    def spy_io(file, *a, **k):
+        opened.append(os.fspath(file) if not isinstance(file, int) else str(file))
+        return real_io_open(file, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(io, "open", spy_io)
+    out = P.predict(params, "default", "e24-resident", AB, FULL)  # the default planned cache, read from disk
+    assert out["range"]
+    names = [os.path.basename(f) for f in opened]
+    assert "clock_points.csv" not in names
+    assert not [f for f in opened if f"{os.sep}runs{os.sep}" in f]  # no E24 rung directory either
+    assert set(names) <= {"planned_inputs.json", "resource-params.json"}, names
+
+
+def test_predict_censored_at_ladder_top():
+    # a light load: every rung's predicted p95 is below 1.25, so N* is only known to be at or above the top
+    out = P.predict(params_true(), "default", "e24-resident", [16, 24, 32], FULL,
+                    planned=flat_cache(cores_ps=0.01, calls_ps=0.001))
+    assert out["n_star"] is None and out["censored"] == ">=32"
+    assert out["range"] == [32, 32] and out["label"] is None
+    assert max(r["p95"] for r in out["curve"]) < 1.25
+
+
+def test_predict_censored_below_the_ladder():
+    out = P.predict(params_true(), "default", "e24-resident", [4096, 8192], FULL, planned=flat_cache())
+    assert out["n_star"] is None and out["censored"] == "<4096"
+    assert out["range"] == [4096, 8192] and out["below_ladder"] is True
+
+
+def test_predict_crossing_is_interior_and_monotone():
+    out = P.predict(params_true(), "default", "e24-resident", AB, FULL, planned=flat_cache())
+    assert out["censored"] is None and AB[0] < out["n_star"] < AB[-1]
+    lo, hi = out["range"]
+    assert lo <= out["n_star"] < hi and AB.index(hi) == AB.index(lo) + 1
+    p = [r["p95"] for r in out["curve"]]
+    assert p == sorted(p)
+    # at N*, the model's p95 is the limit
+    assert P.p95_at(params_true(), out["n_star"], P.planned_rate("default", "e24-resident", FULL, flat_cache()),
+                    FULL) == pytest.approx(1.25, abs=1e-6)
+
+
+def test_pinned_host_has_no_clock_term():
+    pinned = dict(FULL, pin_mhz=2700)
+    rate = P.planned_rate("default", "e24-resident", pinned, flat_cache())
+    assert P.clock_ratio(params_true(), 400, rate, pinned) == 1.0
+    assert P.clock_ratio(params_true(), 400, rate, FULL) > 1.0
+    # shipped clocks cross earlier than the pin at the same load
+    a = P.predict(params_true(), "default", "e24-resident", AB, FULL, planned=flat_cache())
+    b = P.predict(params_true(), "pin2700", "e24-resident", AB, pinned, planned=flat_cache())
+    assert a["n_star"] < b["n_star"]
+
+
+def test_memory_binds_first_labels_memory_host():
+    # (MemTotal - reserve - floor - standby) / MiB per session, E24 SPEC §10.2 with the measured per-session MiB
+    capped = dict(FULL, mem_total_mib=8192 + 1536 + 2 * 20 + 1000 * 100.0, pin_mhz=2700)
+    mem = {"lowduty": {"e24-resident": 100.0}}
+    cache = {"points": {"lowduty": {"warmups": {"1200": {"1": {"cores_per_session": 0.016,
+                                                               "calls_per_s_per_session": 0.0178}}}}}}
+    out = P.predict(params_true(), "lowduty", "resident-inf", [768, 1024, 1280, 1536], capped,
+                    planned=cache, mem_per_session=mem)
+    assert out["n_mem"] == pytest.approx(1000.0)
+    assert out["label"] == "memory_host" and out["range"] == [768, 1024]
+    assert out["n_star"] is None or out["n_star"] > out["n_mem"]
+
+
+def test_smt_off_is_an_extension_sealed_later():
+    with pytest.raises(P.NotSealed):
+        P.predict(params_true(), "default", "e24-resident", AB, dict(FULL, smt=False), planned=flat_cache())
+
+
+def test_missing_planned_inputs_name_the_bring_up_step():
+    with pytest.raises(PL.MissingPlannedInputs, match="planned.py replica"):
+        P.predict(params_true(), "midduty", "e24-sbx", AB, FULL, planned=flat_cache())
+
+
+def test_planned_lookup_fallbacks():
+    e1 = {"cores_per_session": 0.08, "calls_per_s_per_session": 0.02}
+    e2 = {"cores_per_session": 0.06, "calls_per_s_per_session": 0.03}
+    cache = {"points": {"p": {"warmups": {"1200": {"1": e1, "2": e2}, "3600": {"1": e2}},
+                              "lease_cold_per_s_per_session": 0.001},
+                        "q": {"same_as": "p"}}}
+    got = PL.per_session(cache, "p", 1200, 1)
+    assert got["cores_per_session"] == 0.08 and got["how"] == ["exact"]
+    assert PL.per_session(cache, "p", 1200, 3)["cores_per_session"] == pytest.approx(0.07)  # mean of seeds
+    mid = PL.per_session(cache, "p", 2400, 1)  # half way between the recorded warm-ups
+    assert mid["cores_per_session"] == pytest.approx(0.07) and "interpolated between 1200 and 3600" in mid["how"][0]
+    assert PL.per_session(cache, "p", 7200, 1)["cores_per_session"] == 0.06  # past the last: the nearest
+    assert PL.per_session(cache, "q", 1200, 1)["how"][-1] == "q uses p's planned inputs"
+    assert PL.per_session(cache, "p", 1200, 1)["lease_cold_per_s_per_session"] == 0.001  # the point-level figure
+    life = {"e24-sbx": 0.031, "e24-lease": 0.031, "e24-resident": 0}
+    r = PL.planned(cache, "p", 100, 1, 1200, "e24-sbx", life)
+    assert r["busy"] == pytest.approx(100 * (0.08 + 0.031 * 0.02)) and r["calls_s"] == pytest.approx(2.0)
+    assert PL.planned(cache, "p", 100, 1, 1200, "e24-lease", life)["busy"] == pytest.approx(100 * (0.08 + 3.1e-5))
+    assert PL.planned(cache, "p", 100, 1, 1200, "host", life)["busy"] == pytest.approx(8.0)
+
+
+def test_recorded_cache_reads_e24s_planning_and_sealed_model():
+    c = PL.recorded()
+    d = c["points"]["default"]["warmups"]["1200"]["1"]
+    assert d["cores_per_session"] == pytest.approx(0.08962557178579415)  # out/planning/warmup.json, N = 128
+    lo = c["points"]["lowduty"]["warmups"]["3600"]["1"]
+    assert lo["cores_per_session"] == pytest.approx(48 / 2996.104567846076)  # resident's sealed N_cpu
+    assert lo["calls_per_s_per_session"] == pytest.approx((48 / 2896.5374710157143 - 48 / 2996.104567846076) / 0.031)
+    assert c["points"]["pin2700"]["same_as"] == "default"
+    assert c["points"]["lowduty-pin2700"]["same_as"] == "lowduty"
+    # the committed cache is this function's output
+    with open(PL.CACHE) as f:
+        assert json.load(f) == json.loads(json.dumps(c))
+
+
+def test_replica_entry_from_a_probe(monkeypatch):
+    """The bring-up path: resource.py's probe and arm demand, one entry per (warm-up, seed)."""
+    calls = []
+
+    def fake_probe(corpus, warmup_s, window_s, n_probe, seed, plan=None):
+        calls.append((corpus, warmup_s, window_s, n_probe, seed))
+        return {"seed": seed}
+
+    def fake_demand(probe_, arm, params):
+        s = probe_["seed"]
+        return {"e24-resident": {"cores_per_session": 0.01 * s, "calls_per_s_per_session": 0.02 * s,
+                                 "life_calls_per_s_per_session": 0.0},
+                "e24-lease": {"cores_per_session": 0.0, "calls_per_s_per_session": 0.02 * s,
+                              "life_calls_per_s_per_session": 0.003 * s}}[arm]
+
+    monkeypatch.setattr(PL, "_resource", lambda: type("R", (), {"probe": staticmethod(fake_probe),
+                                                                 "arm_demand": staticmethod(fake_demand),
+                                                                 "WINDOW_S": 900.0, "load_params": lambda p: {},
+                                                                 "PARAMS": "x"}))
+    e = PL.replica("c.jsonl", [3600, 7200], [1, 2], n_probe=256)
+    assert sorted(e["warmups"]) == ["3600", "7200"] and sorted(e["warmups"]["3600"]) == ["1", "2"]
+    assert e["warmups"]["7200"]["2"] == {"cores_per_session": 0.02, "calls_per_s_per_session": 0.04,
+                                         "lease_cold_per_s_per_session": 0.006}
+    assert (("c.jsonl", 3600, 900.0, 256, 1) in calls) and len(calls) == 4
+
+
+def test_in_sample_report_on_e24():
+    rows = F.load_rows()
+    assert len(rows) == 71
+    params = F.fit(F.attach_planned(rows, PL.load()))
+    for part in ("occupancy", "clock", "sharing"):
+        assert params[part]["rows"] > 0
+    out = P.predict(params, "default", "e24-resident", AB, FULL)
+    lo, hi = out["range"]
+    assert lo in AB and hi in AB and lo <= hi
+    assert set(out) >= {"n_star", "range", "label", "n_mem"}

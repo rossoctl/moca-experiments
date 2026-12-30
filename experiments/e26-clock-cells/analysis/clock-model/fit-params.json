@@ -1,0 +1,29 @@
+{
+ "spec": "experiments/e26-clock-cells/SPEC.md \u00a77",
+ "form": "active = a*planned_busy + b*planned_calls_s; mhz = f1 - c*active - d*calls_s; p95 = (f(1)/f(N)) * (1 + g0 + s*max(0, active/cores - knee))",
+ "cores": 48,
+ "occupancy": {
+  "a": 1.0602882761239403,
+  "b": -0.29872272337857375,
+  "rows": 45,
+  "rmse_cores": 1.4996063898632577
+ },
+ "clock": {
+  "f1": 3778.1089456576337,
+  "c": 12.35937748600771,
+  "d": 15.67944175970034,
+  "rows": 45,
+  "rmse_mhz": 43.57941510402624
+ },
+ "sharing": {
+  "g0": 0.15192105272291861,
+  "s": 3.8441418078528833,
+  "knee": 0.7438692847824769,
+  "rows": 26,
+  "rmse": 0.06453840531801608
+ },
+ "fit_data": {
+  "points": "experiments/e26-clock-cells/analysis/e24-gap/clock_points.csv",
+  "planned": "experiments/e26-clock-cells/analysis/clock-model/planned_inputs.json"
+ }
+}
