@@ -72,10 +72,20 @@ echo "${!v}"
 S
 # the timer (E26_SLEEP): its argument to $STUB_CALLS; then, for argument A: a line on the FIFO SLEEP_STARTED_A names,
 # a line read from the FIFO SLEEP_GATE_A names (returns when the test writes it), and a block until killed when A is in
-# SLEEP_BLOCK (space-separated). Otherwise it returns at once.
+# SLEEP_BLOCK (space-separated). Otherwise it returns at once. SLEEP_PASS=N: the first N calls (counted in
+# SLEEP_COUNT) return at once, each after SLEEP_BURN loop iterations of CPU work (the sampler's child: a known cost).
 cat >"$T/fsleep" <<'S'
 #!/usr/bin/env bash
 echo "sleep $*" >>"$STUB_CALLS"
+if [ -n "${SLEEP_PASS:-}" ]; then
+  n=$(($(cat "$SLEEP_COUNT" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$SLEEP_COUNT"
+  if [ "$n" -le "$SLEEP_PASS" ]; then
+    i=0
+    while [ "$i" -lt "${SLEEP_BURN:-0}" ]; do i=$((i + 1)); done
+    exit 0
+  fi
+fi
 v=SLEEP_STARTED_$1
 [ -z "${!v:-}" ] || echo "slept $1" >"${!v}"
 v=SLEEP_GATE_$1
@@ -164,9 +174,29 @@ if [ -f "$CS" ]; then
   check "cstate window end: exit 0, both snapshots, 180 iterations, turbostat not signalled, its exit in the note" \
     "$?/$([ -s "$O/cpuidle-start.json" ] && [ -s "$O/cpuidle-end.json" ] && echo both)/$(grep -c -- '^turbostat .*--num_iterations 180 ' "$STUB_CALLS")/$(grep -c pkill "$STUB_CALLS")/$(grep -c 'turbostat exit 0' "$O/cstate.note")" \
     "0/both/1/0/1"
+  setidle 0 0 99 9999
   cs bash "$CS" stop "$O"
-  check "cstate stop after the window's end: exit 0, nothing signalled, the end snapshot kept" \
-    "$?/$(grep -c pkill "$STUB_CALLS")/$(snapjq "$O/cpuidle-end.json" 's["cpus"]["cpu0"]["states"]["state0"]["time"]')" "0/0/100"
+  check "cstate stop after the window's end: exit 0, nothing signalled, the end snapshot kept, no lock dir left" \
+    "$?/$(grep -c pkill "$STUB_CALLS")/$(snapjq "$O/cpuidle-end.json" 's["cpus"]["cpu0"]["states"]["state0"]["time"]')/$([ -e "$O/.cstate-end.d" ] && echo lock || echo none)" "0/0/100/none"
+  setidle 0 0 10 100
+
+  # stop while start waits for turbostat after the window's end (turbostat still running; the end snapshot is
+  # start's, so stop does not signal turbostat): start stops turbostat and waits again; the note says the exit was a
+  # stop, and start ends
+  O=$T/r2b
+  : >"$STUB_CALLS"
+  rm -f "$T/ts.fifo" "$T/sl.fifo"
+  mkfifo "$T/ts.fifo" "$T/sl.fifo"
+  "${CSENV[@]}" TS_STARTED="$T/ts.fifo" TS_BLOCK=1 E26_CSTATE_WAITING="$T/sl.fifo" bash "$CS" start "$O" 900 &
+  spid=$!
+  read -r _ <"$T/ts.fifo"
+  read -r _ <"$T/sl.fifo" # start took the window's end snapshot and is about to wait on turbostat
+  cs bash "$CS" stop "$O"
+  wait "$spid"
+  check "cstate stop during start's final wait: start ends (exit 0), turbostat stopped, its exit noted as stopped" \
+    "$?/$(grep -c '^sudo -n pkill' "$STUB_CALLS")/$(grep -c 'turbostat exit 143 (stopped)' "$O/cstate.note")/$([ -s "$O/cpuidle-end.json" ] && echo end)" \
+    "0/1/1/end"
+  rm -f "$T/ts.fifo" "$T/sl.fifo"
 
   # turbostat absent: snapshots still taken, the rung goes on (exit 0), the absence noted, no turbostat.txt
   O=$T/r3
@@ -260,6 +290,23 @@ if [ -f "$TC" ]; then
     "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import cstates; s = cstates.thread_split(sys.argv[2]); print(round(s["guest_s"] * float(sys.argv[3]) / 100, 3), round(s["vmm_s"] * float(sys.argv[3]) / 100, 3))' "$E26R/../analysis" "$O/threadcpu.jsonl" "$(tcjq "$O/threadcpu.jsonl" 'd["clk_tck"]')")" \
     "6.7 0.27"
   check "threadcpu: an exit note with the tick count" "$(grep -c 'ticks 1, without a VM 0' "$O/threadcpu.note")" "1"
+
+  # the sampler's own CPU is measured: two ticks, the first timer a child that burns 300000 loop iterations, so tick
+  # 2's children_s holds it (and tick 1's python), above tick 1's; the exit note's total is above 0 too
+  O=$T/t1b
+  mkdir -p "$O"
+  rm -f "$T/sleep-count"
+  env E24_PROC="$PROC" E26_SLEEP="$T/fsleep" SLEEP_PASS=1 SLEEP_BURN=300000 SLEEP_COUNT="$T/sleep-count" \
+    SLEEP_BLOCK=60 SLEEP_STARTED_60="$T/sl.fifo" bash "$TC" start "$O" &
+  tpid=$!
+  read -r _ <"$T/sl.fifo" # tick 2 written, the second timer blocks
+  kill -TERM "$tpid"
+  wait "$tpid"
+  check "threadcpu: the sampler's CPU is measured: tick 2's children_s > tick 1's and > 0.05 s; the exit note's > 0" \
+    "$?/$(python3 -c 'import json, sys
+l = [json.loads(x)["sampler"] for x in open(sys.argv[1])]
+print(len(l), l[1]["children_s"] > l[0]["children_s"], l[1]["children_s"] > 0.05)' "$O/threadcpu.jsonl")/$(sed -n 's/.*sampler CPU \([0-9.]*\) s$/\1/p' "$O/threadcpu.note" | awk '{ print ($1 > 0.05) }')" \
+    "0/2 True True/1"
 
   # 40 VMs: 32 sampled per tick, distinct
   for p in $(seq 1000 1039); do proc "$p" firecracker "$p" "$p:firecracker:1:1" "$((p + 5000)):fc_vcpu 0:2:2"; done

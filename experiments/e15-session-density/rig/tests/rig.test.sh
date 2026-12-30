@@ -5443,16 +5443,17 @@ fi
 # --- rung.sh's E26 hook: under E26=1, capture.sh (E26's C-state and per-thread CPU captures) starts with the driver
 # from the same launch as the perf sampler, DIR the rung dir, START_DELAY_S the warm-up, WINDOW_S the window, and is
 # stopped at the rung's end. The stub records its pid and argv, signals the driver stub (STUB_DRIVER_WAIT) and waits
-# an hour. With E26 unset, nothing; with E26=1 and no capture.sh, the rung is refused before the worker starts.
+# on a FIFO no one writes until it is killed. With E26 unset, nothing; with E26=1 and no capture.sh, the rung is refused
+# before the worker starts.
 test_e26_rung_captures() {
   local cap="$RS/e26cap.sh" clog="$RS/e26cap-args.log" cdir="$RS/runs/default/e24-sbx/N1" cpid cargs rc
   cat >"$cap" <<SH
 echo "\$\$ \$*" >>"$clog"
 : >"\$STUB_DRIVER_WAIT"
-exec sleep 3600 # timing: never fires; the rung stops the capture at its end
+read -r _ <"$TMP/cap-never" # blocks until the rung stops the capture (no one writes the FIFO)
 SH
-  rm -f "$clog" "$TMP/cap-wait"
-  mkfifo "$TMP/cap-wait"
+  rm -f "$clog" "$TMP/cap-wait" "$TMP/cap-never"
+  mkfifo "$TMP/cap-wait" "$TMP/cap-never"
   e24rung e24-sbx E26=1 E26_CAPTURE="$cap" E15_WARMUP_S=7 E15_WINDOW_S=11 STUB_DRIVER_WAIT="$TMP/cap-wait"
   rc=$?
   read -r cpid cargs <"$clog"
@@ -5465,7 +5466,7 @@ SH
   e24rung e24-sbx E26=1 E26_CAPTURE="$RS/no-such-capture.sh"
   check "rung under E26 without capture.sh: refused before the worker or the driver starts" \
     "$?/$(grep -c '^worker-start\|^driver$' "$SORD")/$(grep -c 'no-such-capture.sh' "$TMP/ship-rung.out")" "1/0/1"
-  rm -f "$TMP/cap-wait"
+  rm -f "$TMP/cap-wait" "$TMP/cap-never"
 }
 test_e26_rung_captures
 # <<< E26 Task 5 <<<

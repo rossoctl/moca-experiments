@@ -25,7 +25,8 @@
 # of OUT/.cstate-end.d decides, so it is taken once.
 #
 # Exit: 0; 2 usage. Test hooks: E24_SYS (default /sys), E26_SLEEP (default sleep: the window's timer), E26_TURBOSTAT
-# (default turbostat: the name looked up on PATH).
+# (default turbostat: the name looked up on PATH), E26_CSTATE_WAITING (a FIFO start writes a line to just before its
+# final wait on turbostat).
 set -uo pipefail
 SYS=${E24_SYS:-/sys}
 SLEEP=${E26_SLEEP:-sleep}
@@ -78,8 +79,10 @@ os.replace(out + ".tmp", out)
 PY
 }
 
-# end_snapshot WHY: the end snapshot, once (the first caller to create OUT/.cstate-end.d); 1 when another took it
+# end_snapshot WHY: the end snapshot, once (the first caller to create OUT/.cstate-end.d, while there is no
+# cpuidle-end.json: start removes the lock dir only after the snapshot is written); 1 when another took it
 end_snapshot() {
+  [ ! -e "$OUT/cpuidle-end.json" ] || return 1
   mkdir "$OUT/.cstate-end.d" 2>/dev/null || return 1
   snapshot "$OUT/cpuidle-end.json" || note "cpuidle end snapshot failed ($1)"
   return 0
@@ -127,15 +130,30 @@ start)
     wait "$spid"
     spid=""
   fi
+  tstop=0
   if end_snapshot "$([ "$stopped" = 1 ] && echo "stopped early" || echo "the window's end")" &&
     [ "$stopped" = 1 ] && [ -n "$tpid" ]; then
     stop_turbostat
+    tstop=1
   fi
   if [ -n "$tpid" ]; then
-    wait "$tpid"
-    note "turbostat exit $? (turbostat.log)"
+    # A SIGTERM during this wait (stop, after the window's end took the snapshot) interrupts it with turbostat still
+    # running: stop turbostat (once) and wait again, until it has exited.
+    trc=0
+    [ -z "${E26_CSTATE_WAITING:-}" ] || echo waiting >"$E26_CSTATE_WAITING"
+    wait "$tpid" || trc=$?
+    while kill -0 "$tpid" 2>/dev/null; do
+      if [ "$stopped" = 1 ] && [ "$tstop" = 0 ]; then
+        stop_turbostat
+        tstop=1
+      fi
+      trc=0
+      wait "$tpid" || trc=$?
+    done
+    note "turbostat exit $trc$([ "$stopped" = 1 ] && echo " (stopped)") (turbostat.log)"
   fi
   rm -f "$OUT/cstate.pid"
+  rm -rf "$OUT/.cstate-end.d"
   exit 0
   ;;
 stop)

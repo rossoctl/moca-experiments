@@ -12,7 +12,10 @@ Readers of what experiments/e26-clock-cells/rig/cstate.sh and threadcpu.sh write
   turbostat leaves a core's counters (CoreTmp) off all but the core's first thread's row, and a package's (PkgWatt)
   off all but the package's first CPU's: those keys are absent there, never 0. Lines outside the table are skipped.
 - thread_split(path) -> {"guest_s", "vmm_s", "sampler_s"}: from threadcpu.jsonl. Each VM (pid and start time, so a
-  reused pid is another VM) counts once, at its last reading: per-thread utime + stime are cumulative. Threads named
+  reused pid is another VM) counts once, at its last reading: per-thread utime + stime are cumulative. guest_s and
+  vmm_s are therefore sums of per-VM totals since each VM's boot, at its last sampled tick (a long-lived VM's include
+  its CPU before the window; the sample of 32 VMs is drawn afresh each tick). Only their ratio is meant for use
+  (controller ruling R18): the guest share of the VM processes' CPU, applied to the arm's cgroup CPU. Threads named
   fc_vcpu* (Firecracker names them "fc_vcpu <index>") are the guest; the rest of the process is the VMM. sampler_s is
   the sampler's own CPU (self and children), cumulative, at its last line. An empty file (e26-host: no VMs) reads all
   None.

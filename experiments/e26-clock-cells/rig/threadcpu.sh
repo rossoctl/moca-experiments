@@ -10,7 +10,8 @@
 #   {"ts", "clk_tck", "vm_procs": VM processes found, "vms": [{"pid", "start", "threads": [{"tid", "comm", "utime",
 #    "stime", "guest_time"}]}], "sampler": {"self_s", "children_s"}}
 # sampler is this script's own CPU so far (bash's `times`: the shell and its reaped children, the per-tick python), in
-# seconds, cumulative. A process or thread that ends mid-read is left out of that tick.
+# seconds, cumulative. `times` runs in this shell with its output redirected to OUT/.times (a builtin with a redirect
+# does not fork); in a pipeline or $(...) it would run in a forked child and report that child's zero rusage. A process or thread that ends mid-read is left out of that tick.
 # A tick with no VM process (the e26-host arm runs none) writes no line: the file stays empty, and OUT/threadcpu.note
 # says so at the first such tick. On SIGTERM a last note line: "ticks N, without a VM M, sampler CPU S s". Exit 0.
 #
@@ -29,10 +30,23 @@ mkdir -p "$OUT" || exit 2
 : >"$OUT/threadcpu.jsonl"
 CLK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 note() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$OUT/threadcpu.note"; }
-# cpu_s: this shell's and its children's CPU so far, "SELF CHILDREN" in seconds (bash's times: "XmY.YYYs XmY.YYYs")
-cpu_s() {
-  times | awk '{ s = 0; for (i = 1; i <= 2; i++) { split($i, a, "m"); sub("s", "", a[2]); s += a[1] * 60 + a[2] }
-    printf "%s%.3f", (NR > 1 ? " " : ""), s }'
+# cpu_ms: this shell's and its reaped children's CPU so far, in ms, into SELF_MS and CHILD_MS. bash's `times` prints
+# "XmY.YYYs XmY.YYYs" (user, system) for the shell, then for its children. Run in this shell, never forked (above).
+cpu_ms() {
+  local l f m s frac sum
+  times >"$OUT/.times"
+  SELF_MS=0 CHILD_MS=0
+  local n=0
+  while read -r l; do
+    sum=0
+    for f in $l; do
+      [[ "$f" =~ ^([0-9]+)m([0-9]+)(\.([0-9]+))?s$ ]] || continue
+      m=${BASH_REMATCH[1]} s=${BASH_REMATCH[2]} frac=${BASH_REMATCH[4]}000
+      sum=$((sum + 10#$m * 60000 + 10#$s * 1000 + 10#${frac:0:3}))
+    done
+    if [ "$n" = 0 ]; then SELF_MS=$sum; else CHILD_MS=$sum; fi
+    n=$((n + 1))
+  done <"$OUT/.times"
 }
 
 term=0
@@ -43,7 +57,8 @@ empty=0
 while [ "$term" = 0 ]; do
   ticks=$((ticks + 1))
   rc=0
-  python3 - "$PROC" "$OUT/threadcpu.jsonl" "$NVM" "$CLK" "$(cpu_s)" <<'PY' || rc=$?
+  cpu_ms
+  python3 - "$PROC" "$OUT/threadcpu.jsonl" "$NVM" "$CLK" "$SELF_MS $CHILD_MS" <<'PY' || rc=$?
 import json, os, random, sys, time
 proc, out, nvm, clk, cpu = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5].split()
 
@@ -91,7 +106,7 @@ for pid in sorted(random.sample(vms, min(nvm, len(vms)))):
             continue
     rows.append({"pid": pid, "start": start, "threads": threads})
 line = {"ts": time.time(), "clk_tck": clk, "vm_procs": len(vms), "vms": rows,
-        "sampler": {"self_s": float(cpu[0]), "children_s": float(cpu[1])}}
+        "sampler": {"self_s": int(cpu[0]) / 1000.0, "children_s": int(cpu[1]) / 1000.0}}
 with open(out, "a") as fh:
     fh.write(json.dumps(line, sort_keys=True) + "\n")
 PY
@@ -107,6 +122,8 @@ PY
   wait "$spid"
   spid=""
 done
-read -r self children <<<"$(cpu_s)"
-note "ticks $ticks, without a VM $empty, sampler CPU $(awk -v a="$self" -v b="$children" 'BEGIN { printf "%.3f", a + b }') s"
+cpu_ms
+rm -f "$OUT/.times"
+t_ms=$((SELF_MS + CHILD_MS))
+note "ticks $ticks, without a VM $empty, sampler CPU $((t_ms / 1000)).$(printf '%03d' $((t_ms % 1000))) s"
 exit 0
