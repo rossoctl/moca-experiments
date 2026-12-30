@@ -5312,6 +5312,82 @@ test_e26_points() {
 }
 test_e26_points
 # <<< E26 Task 3 <<<
+
+# >>> E26 Task 4 >>>
+# --- E26's e26-host rung (experiments/e26-clock-cells/SPEC.md §5; PLAN Task 4): E24's rung harness under E26=1 alone.
+# An extra stub dir first on PATH: sudo writes the reference worker's banner (E26_BANNER_ROOT: its workspace_root) and
+# attach line for the worker unit, else hands over to the harness's sudo; grpcurl, for the banner probe's key, appends
+# E26_START (the wrapper's start line) to the rung's host-exec.log and ends the Exec with 0, else the harness's refusal;
+# ip says the netns is up with lo only (host-netns.sh status). The host's pieces (e26-worker, the shim, the rootfs, the
+# template tree) are files in the harness root.
+e26rung() { # [VAR=val ...]: an e26-host rung at N=1, point default; exit code as rung.sh's
+  local e=$RS/e26stub
+  mkdir -p "$e" "$RS/e26/shim" "$RS/e26/rootfs/bin" "$RS/e26/template-ws/template/project"
+  cat >"$e/sudo" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+*"systemd-run "*"--unit=e15-worker.service"*)
+  echo "\${*:2}" >>"$SSYS"
+  touch "$RS/worker-up"; echo worker-start >>"$SORD"
+  for a; do case "\$a" in StandardOutput=file:*)
+    printf '2026/12/30 10:00:00 worker: relay=127.0.0.1:9643 sandbox_id=e15 tls=false capacity=1024 caps=[bash base64 file python3 git] labels=map[] workspace_root=%s workspace_idle=24h0m0s\n2026/12/30 10:00:01 worker: attached, serving execs\n' "\${E26_BANNER_ROOT:-$RS/workspaces/e26-host}" >"\${a#StandardOutput=file:}" ;;
+  esac; done
+  exit 0 ;;
+esac
+exec "$RSS/sudo" "\$@"
+SH
+  cat >"$e/grpcurl" <<SH
+#!/usr/bin/env bash
+case "\$*" in *'"workspace_key": "e26-banner-probe"'*) ;; *) exec "$RSS/grpcurl" "\$@" ;; esac
+echo "\$E26_START" >>"$RS/runs/default/e26-host/N1/host-exec.log"
+mkdir -p "$RS/workspaces/e26-host/e26-banner-probe" "$RS/e26/upper/e26-banner-probe"
+echo '{"end": {"exitCode": 0}}'
+SH
+  cat >"$e/ip" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+"netns list") echo e26-host ;;
+"-n e26-host -br link show") echo "lo UNKNOWN 00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP>" ;;
+esac
+SH
+  chmod +x "$e"/*
+  printf '#!/bin/sh\n# the reference worker\n' >"$RS/bin/e26-worker"
+  printf '#!/bin/sh\n' >"$RS/e26/shim/bash"
+  printf '#!/bin/sh\n' >"$RS/e26/rootfs/bin/bash"
+  chmod +x "$RS/bin/e26-worker" "$RS/e26/shim/bash" "$RS/e26/rootfs/bin/bash"
+  echo seeded >"$RS/e26/template-ws/template/project/file"
+  mkdir -p "$RS/e26/upper/e15-old-0-0"
+  e24rung e26-host E26=1 PATH="$e:$RSS:$STUB:$PATH" \
+    E26_START="e26-host start root=$RS/e26/rootfs slice=e15-host.slice quota=100% netns=e26-host ws=$RS/workspaces/e26-host/e26-banner-probe pid=4242" "$@"
+}
+test_e26_host_rung() {
+  local rc w
+  e26rung
+  rc=$?
+  w=$(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's#.*/##' | sort | tr '\n' ' ')
+  check "e26 rung: e26-host runs (exit 0) the reference worker as root with the shim first on PATH, the driver with E24's flags" \
+    "$rc/$(grep -c -- "--unit=e15-worker.service.* $RS/bin/e26-worker\$" "$SSYS")/$(grep -- '--unit=e15-worker.service' "$SSYS" | grep -c -e 'User=' -e /dev/kvm)/$(sed -n 's/^PATH=//p' "$RS/runs/default/e26-host/N1/worker.env" | cut -d: -f1)/$(e24tail)" \
+    "0/1/0/$RS/e26/shim/--timeout-factor 1.5 --end-session-defer --end-session-rate 50"
+  # (the harness's sudo records an rm instead of running it, so the probe's removal is read from its log)
+  check "e26 rung: the workspaces are directory copies of the template tree per key (no image); old uppers wiped; the probe's dirs removed" \
+    "$(case "$w" in e15-*) echo keys ;; esac)/$(cat "$RS"/workspaces/e26-host/e15-*-0-0/project/file 2>/dev/null | sort -u)/$(find "$RS/workspaces/e26-host" -name workspace.img | wc -l | tr -d ' ')/$(find "$RS/e26/upper" -mindepth 1 -maxdepth 1 ! -name e26-banner-probe | wc -l | tr -d ' ')/$(grep -cxF "sudo-rm -rf $RS/workspaces/e26-host/e26-banner-probe $RS/e26/upper/e26-banner-probe" "$SORD")" \
+    "keys/seeded/0/0/1"
+  check "e26 rung: params.json records the e26-host worker binary and the E24 driver flags" \
+    "$([ "$(sparams e26-host worker_bin_sha256)" = "$(e24_sha "$RS/bin/e26-worker")" ] && echo e26-worker)/$(sparams e26-host timeout_factor)/$(sparams e26-host end_session_defer)" \
+    "e26-worker/1.5/True"
+  e26rung E26_START="e26-host start root=$RS/e26/rootfs slice=e15-host.slice netns=e26-host ws=$RS/workspaces/e26-host/e26-banner-probe pid=4242"
+  rc=$?
+  check "e26 rung: a start line without quota: the rung refuses to start (exit 4), the driver not started" \
+    "$rc/$(grep -c '^driver$' "$SORD")/$(grep -c 'first start line has no quota=100%' "$TMP/ship-rung.out")" "4/0/1"
+  e26rung E26_BANNER_ROOT=/srv/e15/workspaces
+  rc=$?
+  check "e26 rung: a banner with another workspace root: exit 4, the driver not started" \
+    "$rc/$(grep -c '^driver$' "$SORD")/$(grep -c 'does not show workspace_root=' "$TMP/ship-rung.out")" "4/0/1"
+  e24rung e26-host
+  check "e26 rung: with E26 unset (E24=1) e26-host is an unknown ARM (exit 2, nothing started)" "$?/$(grep -c . "$SSYS")" "2/0"
+}
+test_e26_host_rung
+# <<< E26 Task 4 <<<
 check "ship-300-l2: record.py judges its footprint drift as the other lease arms (RESIDENT)" \
   "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import record; print("ship-300-l2" in record.RESIDENT)' "$RIG/../analysis" 2>&1)" "True"
 rm -rf "$RS" "$RSS"

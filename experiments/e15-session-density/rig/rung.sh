@@ -10,6 +10,8 @@
 #          (E20: E20=1, fresh-metal; E17c's arms on the E20_ROOTFS arm's leaf -- blk, pmem-nodax, pmem-dax, pmem-dax-pin)
 #          | e24-resident | e24-sbx | e24-lease   (E24: E24=1, fresh-metal; main's lease mode as a resident VM, SBX, the
 #            shipped lease; experiments/e24-density-model/SPEC.md §5)
+#          | e26-host   (E26: E26=1, fresh-metal; no VM: moca's reference worker with the rig's per-Exec wrapper,
+#            experiments/e26-clock-cells/rig/host-exec.sh; point default; its banner check refuses with exit 4)
 #   N      session population (>= 1)
 #   POINT  default | short | long | no-infra | no-chains | smoke | mem512 | lowduty   (points.sh: corpus
 #          /srv/e15/corpora/<its corpus>, library, workspace template, image size)
@@ -496,6 +498,13 @@ elif [ "$WS_COPY" = sparse ]; then
     die "not enough disk for $((N * K)) sparse workspaces: $est"
   log "workspaces (sparse): $est"
 fi
+# E26's e26-host (E26=1): no workspace images. Each key gets a directory copy of the template's tree (lib.sh
+# e26_host_seed; the copy setup.sh extracted from the same image), and every session's overlay upper is wiped.
+# (The VM arms' block below is deliberately not re-indented.)
+if [ "$ARM" = e26-host ]; then
+log "pre-creating $((N * K)) e26-host workspace directories (cp -a --reflink=auto of $(e26_template_ws); K=$K, mean span ${span_min} min)"
+e26_host_seed "$(e26_template_ws)" "$RUN_ID" "$N" "$K"
+else
 log "pre-creating $((N * K)) $WS_COPY workspaces (K=$K, mean span ${span_min} min)"
 sudo -n bash -c '
   set -e
@@ -508,6 +517,7 @@ sudo -n bash -c '
       chmod 0600 "$d/workspace.img"
     done
   done' _ "$E15_WORKSPACES" "$TEMPLATE" "$RUN_ID" "$N" "$K" "$(workspace_cp_flag "$WS_COPY")"
+fi
 # OOM kills anywhere in e15.slice over the rung (SPEC §7.2: an OOM kill fails the rung).
 oom_count() { awk '$1=="oom_kill"{print $2; f=1} END{if(!f) print 0}' "$E15_CG/memory.events" 2>/dev/null || echo 0; }
 oom_before=$(oom_count)
@@ -570,7 +580,8 @@ else
   # same one). The worker's startup banner (moca remote-worker/cmd/microvm-worker/main.go, leaseBanner) says lease=on
   # only when the snapshot advertises lease-v1 under firecracker, lease=off otherwise. Checked before the attach
   # probe and the driver, so a rung on the wrong snapshot measures nothing.
-  if [ "${E17B:-}" = 1 ]; then
+  # E26's e26-host runs the reference worker, which has no lease mode: its banner check is after the attach check.
+  if [ "${E17B:-}" = 1 ] && [ "$ARM" != e26-host ]; then
     banner=$(grep -m1 'microvm-worker: relay=' "$DIR/worker.log" || true)
     [ -n "$banner" ] || die "no startup banner ('microvm-worker: relay=...') in $DIR/worker.log: lease=on cannot be confirmed (E17B=1); the driver was not started"
     case " $banner " in
@@ -644,6 +655,21 @@ else
   [ "$probe_rc" = 0 ] ||
     die "relay attach check failed: no Exec through $E15_UNIT_RELAY reached the worker within ${E15_ATTACH_TIMEOUT_S:-60} s (rig error, not a measured result); see $DIR/attach-probe.log, $DIR/worker.log, $E15_LOGS/relay.log"
   log "relay attach check passed (the worker refused the probe key $E15_PROBE_KEY: no VM started)"
+  # E26's e26-host (E26=1; SPEC §5): the banner check. One Exec on E26_PROBE_KEY (a valid key no session uses) makes
+  # the wrapper write its first start line; the worker's banner must show the workspace root and that line every field
+  # (lib.sh e26_host_banner_check), else the rung refuses to start: exit 4 (E24's code), the driver not started. The
+  # probe's workspace and upper are then removed, so the rung starts with the seeded workspaces only.
+  if [ "$ARM" = e26-host ]; then
+    gexec "$E26_PROBE_KEY" true >"$DIR/banner-probe.log" 2>&1 ||
+      die "e26-host banner probe: the Exec on $E26_PROBE_KEY failed (rig error); see $DIR/banner-probe.log, $DIR/worker.log"
+    if ! e26_host_banner_check "$DIR/worker.log" "$DIR/host-exec.log" 2>"$DIR/banner-check.log"; then
+      cat "$DIR/banner-check.log" >&2
+      log "e26-host banner check failed: the rung does not start (exit 4); the driver was not started"
+      exit 4
+    fi
+    sudo -n rm -rf "${E26_HOST_WS_ROOT:?}/$E26_PROBE_KEY" "${E26_UPPER:?}/$E26_PROBE_KEY"
+    log "e26-host banner check passed: $(head -1 "$DIR/host-exec.log")"
+  fi
 fi
 
 # --- 4. driver + sampler ---------------------------------------------------------------------
@@ -679,7 +705,7 @@ fi
 e24_flag=()
 e24_rec=() # params.json's e24_driver_flags: lease_flag's E24 flags and e24_flag, in the driver's argv order
 if [ "${E24:-}" = 1 ]; then
-  case "$ARM" in e24-resident | e24-sbx | e24-lease) e24_flag=(--timeout-factor 1.5 --end-session-defer --end-session-rate "${E15_END_SESSION_RATE:-50}") ;; esac
+  case "$ARM" in e24-resident | e24-sbx | e24-lease | e26-host) e24_flag=(--timeout-factor 1.5 --end-session-defer --end-session-rate "${E15_END_SESSION_RATE:-50}") ;; esac
   [ "$e24_end_reset" != 1 ] || lease_flag+=(--lease-end-reset)
   [ "$e24_cut_unjudged" != 1 ] || lease_flag+=(--first-cut-unjudged)
   for f in "${lease_flag[@]}"; do case "$f" in --lease-end-reset | --first-cut-unjudged) e24_rec+=("$f") ;; esac; done
@@ -835,6 +861,8 @@ ship_wbin=""
 [ "${E17D:-}" != 1 ] || ship_wbin+=" \"ship-300-l2\": \"$(worker_bin ship-300-l2)\","
 # E24: the e24 arms' entries, resolved only under E24=1.
 [ "${E24:-}" != 1 ] || ship_wbin+=" \"e24-resident\": \"$(worker_bin e24-resident)\", \"e24-sbx\": \"$(worker_bin e24-sbx)\", \"e24-lease\": \"$(worker_bin e24-lease)\","
+# E26: e26-host's entry (the reference worker), resolved only under E26=1.
+[ "${E26:-}" != 1 ] || ship_wbin+=" \"e26-host\": \"$(worker_bin e26-host)\","
 # E17d (E17D=1): the rung's lease mode and restart rule, and whether its snapshot advertises lease-processes-v1.
 e17d_rec=0 e17d_mode="" e17d_lp=0
 if [ "${E17D:-}" = 1 ]; then
@@ -956,7 +984,7 @@ p = {
     # E24 (E24=1; SPEC §3, §5): the e24 arms' driver settings, read from the flags passed (e24_rec above); a flag not
     # passed is false or null
     **(e24_settings(os.environ.get("E24_DRIVER_FLAGS", "").split())
-       if "${E24:-}" == "1" and arm.startswith("e24-") else {}),
+       if "${E24:-}" == "1" and (arm.startswith("e24-") or arm == "e26-host") else {}),
     # E24 (E24=1): the N=1 baseline was measured with an older driver kept by driver-equivalence.txt (the stale check)
     **({"baseline_driver_equivalence": dict(zip(("baseline", "rung", "commit"), os.environ["E24_BASELINE_EQUIV"].split()))}
        if os.environ.get("E24_BASELINE_EQUIV") else {}),

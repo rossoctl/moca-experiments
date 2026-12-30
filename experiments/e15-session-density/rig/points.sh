@@ -240,6 +240,11 @@ e15_point() {
   if [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E24:-}" = 1 ]; then
     case "$1" in default | lowduty) E15_P_ARMS="e24-resident e24-sbx e24-lease control" ;; esac
   fi
+  # E26 (E26=1, fresh-metal; experiments/e26-clock-cells/SPEC.md §6.2): part H runs e26-host at the default point, after
+  # E24's arms. The arm list is not in E15_P_SETTINGS, so point_sig is unchanged.
+  if [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E26:-}" = 1 ]; then
+    case "$1" in default) E15_P_ARMS+=" e26-host" ;; esac
+  fi
   # E17d (E17D=1, fresh-metal): ship-300-l2 runs E17d's two points only (rung.sh refuses an arm its point does not list).
   if [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E17D:-}" = 1 ]; then
     case "$1" in pycache-l2 | squeeze-l2) E15_P_ARMS+=" ship-300-l2" ;; esac
