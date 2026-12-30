@@ -3,7 +3,8 @@
 - rule: E24's analysis/rule.py (group_slowdowns, slowdown, long_calls_of, TAIL_MAX);
 - results_tables: E24's analysis/results_tables.py (robust_verdict, bootstrap_worst, robust_reading: the call-level
   bootstrap, reported as information);
-- holds: E15's analysis/holds.py, the copy E24 itself loads (E24's _e15.py).
+- holds: E15's analysis/holds.py, the copy E24 itself loads (E24's _e15.py);
+- judge: E24's analysis/judge.py (RigError, its file readers, the verdict file name), the copy results_tables uses.
 
 results_tables imports its siblings (judge, label, rule, _e15, _reuse) by name, so E24's analysis dir is on sys.path
 while it loads; rule and holds are then the copies results_tables uses: one of each.
@@ -42,3 +43,4 @@ results_tables = _load("e24_results_tables", _find("e24-density-model/analysis/r
                                                    "e24/analysis/results_tables.py"))
 rule = results_tables.rule
 holds = results_tables.holds
+judge = results_tables.judge
