@@ -512,8 +512,9 @@ fi
 # e26-host's pieces, each skipped when unchanged:
 #   - $E26_WORKER_BIN: moca's reference worker, remote-worker/cmd/worker, from $E15_MOCA at E15_MOCA_PIN (E24's pin,
 #     55236bf), stamp go-e26-worker. An existing binary of another pin is refused, never overwritten.
-#   - $E26_ROOTFS: E24's leaf rootfs (worker_snapimg) extracted read-only (a ro loop mount, cp -a), stamp e26-rootfs
-#     = the leaf manifest's rootfs_sha256. No leaf yet: a note, and e26-host cannot run.
+#   - $E26_ROOTFS: E24's leaf rootfs (worker_snapimg) extracted (a ro loop mount, cp -a), stamp e26-rootfs = the leaf
+#     manifest's rootfs_sha256, then bound onto itself read-only (an UNDO line). No leaf yet: a note, and e26-host
+#     cannot run.
 #   - each template the e26-host points run, its image's tree extracted the same way into $E26_TEMPLATE_WS/<stamp>
 #     (e26_template_ws), stamp e26-<stamp> = the image's sha256: rung.sh copies it per key (e26_host_seed).
 #   - the wrapper, host-exec.sh, installed as $E26_SHIM_DIR/bash (0755, root's); the overlay's mount point and the
@@ -558,7 +559,21 @@ if [ "$METAL" = 1 ] && [ "${E26:-}" = 1 ]; then
   if [ -f "$leaf/manifest.json" ]; then
     rsha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rootfs_sha256"])' "$leaf/manifest.json") ||
       die "no rootfs_sha256 in $leaf/manifest.json"
+    # A new leaf replaces the tree: the read-only bind (below) comes off first, and goes back on after.
+    if ! stamp_ok e26-rootfs "$rsha" && findmnt -rn -M "$E26_ROOTFS" >/dev/null 2>&1; then sudo -n umount "$E26_ROOTFS"; fi
     e26_extract "$leaf/rootfs" "$E26_ROOTFS" e26-rootfs "$rsha" "e26-host's overlay lower, read-only"
+    # Read-only for every process on the host (review M1): bound onto itself, then remounted ro. Recorded once per
+    # setup cycle with its undo; a reboot drops it, and the next setup puts it back (e26_require_host checks it).
+    if ! e26_rootfs_ro; then
+      if ! findmnt -rn -M "$E26_ROOTFS" >/dev/null 2>&1; then
+        ro_line="bind-mount $E26_ROOTFS read-only onto itself (e26-host's overlay lower; E26)"
+        m_cycle_has "$ro_line" ||
+          m_change "$ro_line" "if mountpoint -q $E26_ROOTFS; then sudo -n umount $E26_ROOTFS; fi"
+        sudo -n mount --bind "$E26_ROOTFS" "$E26_ROOTFS"
+      fi
+      sudo -n mount -o remount,bind,ro "$E26_ROOTFS"
+      e26_rootfs_ro || die "$E26_ROOTFS is still not read-only after the bind and remount"
+    fi
     e15_artifact e26-rootfs "$rsha" "$E26_ROOTFS"
     log "e26-host rootfs: $E26_ROOTFS ($leaf/rootfs, $rsha)"
   else

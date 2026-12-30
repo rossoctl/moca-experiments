@@ -995,7 +995,16 @@ E15_VMCG=$E15_CG/e15-vms.slice
 #                     rig applies no egress to E24's VMs (Step 1: no MOCA_EGRESS_CONTROL_SOCK in worker_env, so vmpool
 #                     binds no moca-egress listener and Firecracker gives the guest no NIC; nft and iptables rule sets
 #                     empty; no moca-egress running), so the guests' allowlist is empty: lo only, no veth, no nft
-#   E26_HOST_SLICE    every Exec's scope runs in it (under e15.slice), at CPUQuota=100% (one vCPU's worth)
+#   E26_HOST_SLICE    every Exec's scope runs in it (under e15.slice), at CPUQuota=100% (one vCPU's worth); E26_HOST_CG
+#                     its cgroup directory (e26_host_leftover reads it at the rung's end)
+# What the arm does not copy from the guests (review M3, M4; read with H's results):
+#   - identity: every command runs as root with HOME=/ (the wrapper's env -i), as the guest agent's non-lease path
+#     runs it (root, init's environment), not as the lease arms' exec identity (uid 7000, HOME=/tmp/sbx-home);
+#   - the proxy: HTTPS_PROXY=http://127.0.0.1:3128 as in the guest, but nothing listens on 3128 in the netns, so a
+#     proxied call is refused at connect; in the guest the agent's forwarder accepts it and then fails the splice
+#     (no host listener). Both fail; the error and its timing differ.
+#   - $E26_ROOTFS is bind-mounted read-only onto itself (setup.sh; UNDO umount), so no host process can change the
+#     toolchain under the overlays; e26_require_host refuses a rung when it is not (e.g. after a reboot).
 if [ "${E26:-}" = 1 ]; then
   E26_BASE=$E15_ROOT/e26
   E26_ROOTFS=$E26_BASE/rootfs
@@ -1007,6 +1016,7 @@ if [ "${E26:-}" = 1 ]; then
   E26_GUEST_WS=/workspace
   E26_NETNS=e26-host
   E26_HOST_SLICE=e15-host.slice
+  E26_HOST_CG=$E15_CG/e15-host.slice
   E26_WORKER_BIN=$E15_BIN/e26-worker
   # systemd's default PATH, behind the shim (an EnvironmentFile does not expand $PATH)
   E26_WORKER_PATH=$E26_SHIM_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -1088,12 +1098,30 @@ e26_host_banner_check() {
   }
 }
 
+# e26_rootfs_ro: $E26_ROOTFS is a mount point mounted read-only (setup.sh's bind onto itself).
+e26_rootfs_ro() { findmnt -rn -o OPTIONS -M "$E26_ROOTFS" 2>/dev/null | tr ',' '\n' | grep -qx ro; }
+
+# e26_host_leftover OUT [CGROUP_DIR]: what is still running in e15-host.slice (default $E26_HOST_CG) at the rung's end,
+# before stop_rung_units kills it (review M2): the worker kills an Exec's group only on a timeout or an Abort, so a
+# command's background child (`x &`) outlives a normal Exec. Writes {"slice", "present", "scopes", "tasks"} to OUT:
+# scopes = the *.scope directories under it, tasks = every pid in their cgroup.procs (recursively). Never fails.
+e26_host_leftover() {
+  local out=$1 cg=${2:-$E26_HOST_CG} present=false scopes=0 tasks=0
+  if [ -d "$cg" ]; then
+    present=true
+    scopes=$(find "$cg" -mindepth 1 -maxdepth 1 -type d -name '*.scope' 2>/dev/null | wc -l | tr -d ' ')
+    tasks=$(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null | grep -c . || true)
+  fi
+  printf '{"slice": "%s", "present": %s, "scopes": %s, "tasks": %s}\n' "$E26_HOST_SLICE" "$present" "${scopes:-0}" "${tasks:-0}" >"$out" || true
+}
+
 # e26_require_host: the host is set up for e26-host (start_worker, before the worker starts): the e26-worker build,
 # the shim, the guest rootfs and the netns (host-netns.sh status). Dies naming the first missing piece.
 e26_require_host() {
   [ -x "$E26_WORKER_BIN" ] || die "e26-host: no $E26_WORKER_BIN (run E26=1 setup.sh)"
   [ -x "$E26_SHIM_DIR/bash" ] || die "e26-host: no shim $E26_SHIM_DIR/bash (run E26=1 setup.sh)"
   [ -x "$E26_ROOTFS/bin/bash" ] || die "e26-host: no guest rootfs at $E26_ROOTFS (run E26=1 setup.sh)"
+  e26_rootfs_ro || die "e26-host: $E26_ROOTFS is not mounted read-only (a reboot drops the bind; run E26=1 setup.sh)"
   bash "$E26_RIG/host-netns.sh" status >/dev/null 2>&1 ||
     die "e26-host: netns $E26_NETNS is not up with loopback only (bash $E26_RIG/host-netns.sh status; run E26=1 setup.sh)"
 }

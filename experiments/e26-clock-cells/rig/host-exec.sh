@@ -14,9 +14,11 @@
 #        e26-host start root=ROOTFS slice=e15-host.slice quota=100% netns=e26-host ws=CWD pid=PID
 #   3. execs, in place (so PID stays the worker's child and the group leader):
 #        systemd-run --scope --quiet --slice=e15-host.slice -p CPUQuota=100% --
-#          unshare -m --net=/run/netns/e26-host --fork --
+#          nsenter --net=/run/netns/e26-host -- unshare -m --fork --
 #            /bin/bash THIS --e26-setup ...  (the setup, below)  --  chroot MERGED /bin/bash -c ...
-#      systemd-run --scope execs its command in place, unshare --fork forks one child, and the setup, env and chroot
+#      nsenter --net enters the existing namespace (host-netns.sh's; `unshare --net=FILE` would instead create a new one
+#      and bind-mount it onto FILE, review R17) and execs in place (no --fork).
+#      systemd-run --scope and nsenter exec their command in place, unshare --fork forks one child, and the setup, env and chroot
 #      exec in place: no step calls setsid or setpgid, so every process the command starts stays in the worker's
 #      process group and dies with it (tests/host.test.sh "a killed process group leaves no child").
 #   The setup (--e26-setup), in the new mount namespace (unshare -m makes it private; it is made private again here):
@@ -138,7 +140,7 @@ printf 'e26-host start root=%s slice=%s quota=%s netns=%s ws=%s pid=%s\n' \
 
 CHROOT=$(command -v chroot) || die "no chroot on PATH" 126
 cmd=(systemd-run --scope --quiet "--slice=$SLICE" -p "CPUQuota=$QUOTA" --
-  unshare -m "--net=/run/netns/$NETNS" --fork --
+  nsenter "--net=/run/netns/$NETNS" -- unshare -m --fork --
   "$REAL_BASH" "$SELF" --e26-setup "$ROOTFS" "$up/upper" "$up/work" "$MERGED" "$dir" "$GUEST_WS" --
   "$CHROOT" "$MERGED" /bin/bash -c "$INNER" e26-host "$GUEST_WS" "$CMD" "$@")
 if dry; then

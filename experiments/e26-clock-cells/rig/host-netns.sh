@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # experiments/e26-clock-cells/rig/host-netns.sh up|down|status -- the named network namespace e26-host that every
-# e26-host Exec enters (host-exec.sh: unshare --net=/run/netns/e26-host; SPEC §5 item 2, decision D3).
+# e26-host Exec enters (host-exec.sh: nsenter --net=/run/netns/e26-host, which joins this namespace; never
+# `unshare --net=FILE`, which makes a new one and mounts it over FILE; SPEC §5 item 2, decision D3).
 #
 # The guests' egress, as the rig gives it to E24's VMs, read on the rig (<RIG_IP>, read-only) at Task 4 Step 1:
 #   - E15's worker_env (rig/lib.sh) never sets MOCA_EGRESS_CONTROL_SOCK, the only switch for guest egress in moca's

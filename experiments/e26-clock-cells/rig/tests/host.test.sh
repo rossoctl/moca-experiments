@@ -61,7 +61,7 @@ up=$B/upper/e15-r1-0-0
 # line N of the dry run
 dl() { sed -n "${1}p" "$T/dry.out"; }
 check "host wrapper: assembles scope, quota, namespaces, overlay, chroot in order (line 1: the command)" \
-  "$rc/$(dl 1 | grep -cF "systemd-run --scope --quiet --slice=e15-host.slice -p CPUQuota=100% -- unshare -m --net=/run/netns/e26-host --fork -- /bin/bash $WRAP --e26-setup $B/rootfs $up/upper $up/work $B/merged $ws /workspace -- ")/$(dl 1 | grep -cE "[ /]chroot $B/merged /bin/bash -c ")" \
+  "$rc/$(dl 1 | grep -cF "systemd-run --scope --quiet --slice=e15-host.slice -p CPUQuota=100% -- nsenter --net=/run/netns/e26-host -- unshare -m --fork -- /bin/bash $WRAP --e26-setup $B/rootfs $up/upper $up/work $B/merged $ws /workspace -- ")/$(dl 1 | grep -cE "[ /]chroot $B/merged /bin/bash -c ")" \
   "0/1/1"
 # the setup's steps, in order: the private mounts, the overlay, the tmpfs /tmp, ..., the workspace bind, the chroot last
 order=$(awk '/^mount --make-rprivate/ {print "private"} /^mount -t overlay/ {print "overlay"} /^mount -t tmpfs .* [^ ]*\/merged\/tmp$/ {print "tmp"}
@@ -74,6 +74,9 @@ check "host wrapper: the overlay is lower = rootfs, upper and work = upper/<sess
 check "host wrapper: the command runs with the guest init's environment only (env -i, PATH, HOME=/, the proxy), in /workspace" \
   "$(tail -1 "$T/dry.out" | grep -cF 'env -i HOME=/ TERM=linux PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HTTPS_PROXY=http://127.0.0.1:3128')/$(tail -1 "$T/dry.out" | grep -cF "e26-host /workspace echo\\ hi\\ \\|\\ wc\\ -c")" \
   "1/1"
+
+check "host wrapper: joins the existing netns (nsenter --net=), never unshare --net= (which makes a new one over the file)" \
+  "$(dl 1 | grep -c 'nsenter --net=/run/netns/e26-host -- unshare ')/$(dl 1 | grep -cE 'unshare [^-]*(-[^ ]+ )*--net')" "1/0"
 
 # --- the start line ---------------------------------------------------------------------------------
 check "host wrapper: logs one start line with every field" \
@@ -103,8 +106,10 @@ check "host wrapper: refuses a cwd that is not one session's workspace (exit 126
   "$r1 $r2 $r3 $r4/$(wc -c <"$HLOG" | tr -d ' ')" "126 126 126 126/0"
 
 # --- the process-group kill (unprivileged: fakes that exec through) ---------------------------------------
-# The fakes: systemd-run and unshare drop their options up to "--" and exec the rest; unshare forks first (its
-# --fork) and waits, as the real one does; chroot drops the root and execs the rest; mount, the setup's only
+# The fakes: systemd-run, nsenter and unshare drop their options up to "--" and exec the rest; nsenter records its
+# options (it must join /run/netns/e26-host by --net=, in place); unshare refuses --net= (util-linux would create a
+# new namespace and mount it over the file: review R17), then forks (its --fork) and waits, as the real one does;
+# chroot drops the root and execs the rest; mount, the setup's only
 # privileged step, does nothing. The shim is the wrapper as `bash`, first on PATH, as on the rig, so the fakes'
 # interpreter is /bin/bash by path (`env bash` would find the shim).
 F=$T/fake
@@ -115,8 +120,17 @@ while [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 S
+cat >"$F/nsenter" <<S
+#!/bin/bash
+o=()
+while [ "\$1" != -- ]; do o+=("\$1"); shift; done
+shift
+echo "nsenter \${o[*]} -- \$1" >>"$T/nsenter.log"
+exec "\$@"
+S
 cat >"$F/unshare" <<'S'
 #!/bin/bash
+for a; do case "$a" in --net*) echo "fake unshare: --net= creates a new namespace" >&2; exit 1 ;; esac; done
 while [ "$1" != -- ]; do shift; done
 shift
 "$@" &
@@ -131,6 +145,9 @@ printf '#!/bin/bash\nexit 0\n' >"$F/mount"
 chmod +x "$F"/*
 cp "$WRAP" "$T/shim/bash"
 chmod 0755 "$T/shim/bash"
+# A hang here is the failure (a survivor keeps the pipe open), and the test carries no timer of its own (moca's
+# "Tests and time"): a runner bounds it from outside, e.g. `timeout 600 bash host.test.sh` (CI's job timeout does the
+# same), and reads a timeout as this check failing.
 # killtest PATH_PREFIX: start `bash -c CMD` as the worker does (cwd the workspace, a new process group, PATH with the
 # shim first), wait until CMD has started `sleep 3600` (its "started" line: an event), SIGKILL the group, reap the
 # wrapper, then block on the pipe's read end until every process of the command has exited. Prints
@@ -152,16 +169,25 @@ print("%s/%s/%s" % (line, rc, "eof" if data == b"" else "data"))
 }
 check "host wrapper: a killed process group leaves no child (fakes that exec through; unshare forks)" \
   "$(killtest "$T/shim:$F")" "started/-9/eof"
-check "host wrapper: the kill check ran the wrapper (its start line), not the host's bash" \
-  "$(grep -c "^e26-host start .* ws=$ws pid=" "$HLOG")" "1"
+check "host wrapper: the kill check ran the wrapper (its start line), not the host's bash; nsenter joined the netns" \
+  "$(grep -c "^e26-host start .* ws=$ws pid=" "$HLOG")/$(cat "$T/nsenter.log")" "1/nsenter --net=/run/netns/e26-host -- unshare"
 # The live variant: root, Linux, the real systemd-run, unshare and chroot, the netns, and a guest rootfs to chroot into.
 if [ "$(id -u)" = 0 ] && [ -n "${E26_LIVE_ROOTFS:-}" ] && [ -e /run/netns/e26-host ] && command -v systemd-run >/dev/null; then
   B=$T/live
   mkdir -p "$B/upper" "$B/merged"
   wenv=(E26_BASE="$B" E26_ROOTFS="$E26_LIVE_ROOTFS" E26_UPPER="$B/upper" E26_MERGED="$B/merged" E26_WS_ROOT="$WSR"
     E26_HOST_LOG="$HLOG")
-  check "host wrapper: a killed process group leaves no child (live: systemd-run --scope, unshare, chroot)" \
+  check "host wrapper: a killed process group leaves no child (live: systemd-run --scope, nsenter, unshare, chroot)" \
     "$(killtest "$T/shim")" "started/-9/eof"
+  # The Exec joined host-netns.sh's namespace (lo up, nothing else), and left no extra mount on its file: a new
+  # namespace per Exec (unshare --net=FILE) would show lo down and stack one more mount on /run/netns/e26-host.
+  mounts0=$(findmnt -n /run/netns/e26-host | wc -l | tr -d ' ')
+  links=$(cd "$WSR/e15-r1-0-0" && env "${wenv[@]}" PATH="$T/shim:$PATH" bash -c \
+    'if command -v ip >/dev/null; then ip -br link; else for d in /sys/class/net/*; do f=$(cat "$d/flags"); [ $((f & 1)) = 1 ] && u=UP || u=DOWN; echo "${d##*/} $u"; done; fi')
+  check "host wrapper (live): inside an Exec, only lo, and it is UP (the shared netns, not a new one)" \
+    "$(awk '{print $1}' <<<"$links" | tr '\n' ' ')/$(grep -c '^lo .*UP' <<<"$links")" "lo /1"
+  check "host wrapper (live): /run/netns/e26-host still carries exactly one mount after the Execs" \
+    "$mounts0/$(findmnt -n /run/netns/e26-host | wc -l | tr -d ' ')" "1/1"
 else
   echo "  skip: host wrapper: a killed process group leaves no child (live; needs root, E26_LIVE_ROOTFS and netns e26-host)"
 fi
@@ -277,6 +303,13 @@ systemctl) exit 0 ;;
 esac
 S
 printf '#!/usr/bin/env bash\nexit 1\n' >"$SW/systemctl"
+# findmnt -rn -o OPTIONS -M DIR: the rootfs's mount options, from $T/ro.state (default ro,relatime; "none": no mount)
+cat >"$SW/findmnt" <<S
+#!/usr/bin/env bash
+st=\$(cat "$T/ro.state" 2>/dev/null || echo ro,relatime)
+[ "\$st" != none ] || exit 1
+echo "\$st"
+S
 chmod +x "$SW"/*
 NSV=(up)
 nsrun >/dev/null
@@ -296,6 +329,14 @@ check "lib.sh: the e26-host unit is not started without the shim (names it)" \
   "$?/$(grep -c "no shim $R/e26/shim/bash" "$T/sw.out")" "1/1"
 cp "$WRAP" "$R/e26/shim/bash"
 chmod 0755 "$R/e26/shim/bash"
+for st in rw,relatime none; do
+  echo "$st" >"$T/ro.state"
+  : >"$T/sysd.log"
+  lsh "start_worker e26-host '$T/rung'" E26=1 PATH="$SW:$NP:$PATH" NSD="$NSD" >"$T/sw.out"
+  check "lib.sh: the e26-host unit is not started when the rootfs is not mounted read-only ($st)" \
+    "$?/$(grep -c 'is not mounted read-only' "$T/sw.out")/$(grep -c . "$T/sysd.log")" "1/1/0"
+done
+rm -f "$T/ro.state"
 NSV=(down)
 nsrun >/dev/null
 : >"$T/sysd.log"
@@ -347,6 +388,19 @@ banner /srv/e15/workspaces
 check "lib.sh: banner check refuses a banner with another workspace root" "$(bc | grep -c 'does not show workspace_root=')" "1"
 : >"$BW"
 check "lib.sh: banner check refuses no banner" "$(bc | grep -c 'no reference worker banner')" "1"
+# e26_host_leftover OUT CGROUP_DIR: a fake e15-host.slice with two scopes, one holding two pids and one a nested cgroup
+HC=$T/cg/e15-host.slice
+mkdir -p "$HC/run-a.scope" "$HC/run-b.scope/sub"
+printf '101\n102\n' >"$HC/run-a.scope/cgroup.procs"
+: >"$HC/run-b.scope/cgroup.procs"
+printf '201\n' >"$HC/run-b.scope/sub/cgroup.procs"
+: >"$HC/cgroup.procs"
+lsh "e26_host_leftover '$T/left.json' '$HC'; e26_host_leftover '$T/left0.json' '$T/cg/none'" E26=1 >/dev/null
+check "lib.sh: e26_host_leftover records the scopes and tasks still in e15-host.slice (and an absent slice as none)" \
+  "$(cat "$T/left.json")/$(cat "$T/left0.json")" \
+  '{"slice": "e15-host.slice", "present": true, "scopes": 2, "tasks": 3}/{"slice": "e15-host.slice", "present": false, "scopes": 0, "tasks": 0}'
+check "rung.sh: an e26-host rung writes host-leftover.json before its final stop_rung_units" \
+  "$(grep -B1 -A1 '\[ "\$ARM" != e26-host \] || e26_host_leftover "\$DIR/host-leftover.json"' "$RIG/rung.sh" | tail -1)" "stop_rung_units"
 check "lib.sh: stop_rung_units stops e15-host.slice under E26=1 only" \
   "$(grep -c 'stop_e15_unit "$E26_HOST_SLICE"' "$RIG/lib.sh")/$(grep -A6 '^stop_rung_units()' "$RIG/lib.sh" | grep -c '"${E26:-}" != 1 ] || stop_e15_unit "$E26_HOST_SLICE"')" "1/1"
 
@@ -399,11 +453,23 @@ echo "go \$* (in \$PWD)" >>"$T/go.log"
 while [ "\$1" != -o ]; do shift; done
 printf '#!/bin/sh\n# built\n' >"\$2"; chmod +x "\$2"
 S
+# mount: -o loop,ro IMG DIR copies IMG.tree; --bind D D and -o remount,bind,ro D keep D's state in $T/mnt.state
+# ("rw" or "ro"), which findmnt -M D reports (only for the rootfs; nothing else is a mount point here).
 cat >"$SP/mount" <<S
 #!/usr/bin/env bash
 echo "mount \$*" >>"$T/mount.log"
-[ "\$1 \$2" = "-o loop,ro" ] || exit 1
-cp -R "\$3.tree/." "\$4/"
+case "\$1 \$2" in
+"-o loop,ro") cp -R "\$3.tree/." "\$4/" ;;
+"--bind \$3") [ "\$2" = "\$3" ] && echo rw >"$T/mnt.state" ;;
+"-o remount,bind,ro") [ -f "$T/mnt.state" ] && echo ro >"$T/mnt.state" ;;
+*) exit 1 ;;
+esac
+S
+cat >"$SP/findmnt" <<S
+#!/usr/bin/env bash
+[ -f "$T/mnt.state" ] || exit 1
+case "\$*" in *"-M $R/e26/rootfs"*) ;; *) exit 1 ;; esac
+case "\$*" in *OPTIONS*) echo "\$(cat "$T/mnt.state"),relatime" ;; *) echo "$R/e26/rootfs" ;; esac
 S
 cat >"$SP/umount" <<S
 #!/usr/bin/env bash
@@ -436,6 +502,9 @@ check "setup.sh 8e: builds e26-worker from remote-worker/cmd/worker in the E24 c
 check "setup.sh 8e: extracts the leaf rootfs and the default template tree read-only (loop,ro), each stamped" \
   "$(grep -c '^mount -o loop,ro' "$T/mount.log")/$([ -x "$R/e26/rootfs/bin/bash" ] && echo rootfs)/$(cat "$R/e26/template-ws/template/project/file")/$(cat "$R/state/e26-rootfs")/$([ -f "$R/state/e26-template" ] && echo 1)" \
   "2/rootfs/tree/sha256:feed/1"
+check "setup.sh 8e: binds the rootfs onto itself and remounts it read-only, its UNDO in the manifest before the mount" \
+  "$(grep -E '^mount (--bind|-o remount)' "$T/mount.log" | sed "s#$R/##g" | tr '\n' ';')/$(cat "$T/mnt.state")/$(grep -c "bind-mount $R/e26/rootfs read-only onto itself .* | UNDO: if mountpoint -q $R/e26/rootfs; then sudo -n umount $R/e26/rootfs; fi" "$T/lib-m.md")" \
+  "mount --bind e26/rootfs e26/rootfs;mount -o remount,bind,ro e26/rootfs;/ro/1"
 check "setup.sh 8e: installs host-exec.sh as e26/shim/bash (0755), makes the overlay's mount point and the uppers' dir" \
   "$(cmp -s "$WRAP" "$R/e26/shim/bash" && echo same)/$(stat -c %a "$R/e26/shim/bash" 2>/dev/null || stat -f %Lp "$R/e26/shim/bash")/$([ -d "$R/e26/merged" ] && [ -d "$R/e26/upper" ] && echo dirs)" \
   "same/755/dirs"
@@ -447,7 +516,18 @@ check "setup.sh 8e: PURGE lines for the worker, the rootfs, the template tree an
 : >"$T/mount.log"
 rc=$(erun)
 check "setup.sh 8e: a second run changes nothing (no build, no mount, no new manifest line)" \
-  "$rc/$(wc -c <"$T/go.log" | tr -d ' ')/$(wc -c <"$T/mount.log" | tr -d ' ')/$(grep -c ' | PURGE: \| UNDO: ' "$T/lib-m.md")" "rc=0/0/0/5"
+  "$rc/$(wc -c <"$T/go.log" | tr -d ' ')/$(wc -c <"$T/mount.log" | tr -d ' ')/$(grep -c ' | PURGE: \| UNDO: ' "$T/lib-m.md")" "rc=0/0/0/6"
+echo rw >"$T/mnt.state"
+: >"$T/mount.log"
+rc=$(erun)
+check "setup.sh 8e: a bind left read-write (a half-done run) is remounted ro, no second bind, no second UNDO line" \
+  "$rc/$(sed "s#$R/##g" "$T/mount.log" | tr '\n' ';')/$(cat "$T/mnt.state")/$(grep -c 'read-only onto itself' "$T/lib-m.md")" \
+  "rc=0/mount -o remount,bind,ro e26/rootfs;/ro/1"
+rm -f "$T/mnt.state"
+: >"$T/mount.log"
+rc=$(erun)
+check "setup.sh 8e: after a reboot (no bind) the bind goes back on; the UNDO line is not repeated in the cycle" \
+  "$rc/$(grep -c '^mount --bind' "$T/mount.log")/$(cat "$T/mnt.state")/$(grep -c 'read-only onto itself' "$T/lib-m.md")" "rc=0/1/ro/1"
 echo 1111111111111111111111111111111111111111 >"$R/state/go-e26-worker"
 rc=$(erun)
 check "setup.sh 8e: refuses to overwrite an e26-worker built at another pin" \
