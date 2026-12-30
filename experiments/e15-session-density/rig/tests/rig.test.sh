@@ -5261,6 +5261,57 @@ PY
 }
 test_e24_pin2700_point
 # <<< E24 v0.2 Task PT <<<
+# >>> E26 Task 3 >>>
+# --- E26's points lowduty-pin2700 (C′, SPEC §6.1) and midduty (D, SPEC §6.6) ---------------------------------------
+# Both exist only under E26=1 on fresh-metal. lowduty-pin2700 is lowduty's corpus and template with pin2700's library
+# and pin; midduty replays $E15_CORPORA/midduty (experiments/e26-clock-cells/extract/midduty.sh) with the default
+# library and template. Every older point resolves, and signs, as before.
+test_e26_points() {
+  local s fields
+  t26() { t24 "$1" "$2" E26=1 "${@:3}"; } # PROFILE EXPR [VAR=val ...]: E24=1 E26=1
+  fields='echo "$E15_P_ARMS|$E15_P_CORPUS|${E15_P_LIBRARY#"$E15_ROOT"/}|${E15_P_TEMPLATE#"$E15_ROOT"/}|$E15_P_TEMPLATE_STAMP|$E15_P_IMAGE_MB|$E15_P_DATASET_MIB|$E15_P_DATASET_SEED|$E15_P_SCAN_CLASSES|$E15_P_SCAN_CMD|$E15_P_FALLBACK|${E15_P_PIN_KHZ-unset}|${E15_P_PROBE_CAP_MS-unset}"'
+  check "points: lowduty-pin2700 under E26=1 sets the pin and the pinned library" \
+    "$(t26 fresh-metal "e15_point lowduty-pin2700; $fields")" \
+    "e24-resident e24-sbx e24-lease control|lowduty|src/e24/library/library-pin2700.json|template/workspace.img|template|256|0|1|||0|2700000|unset"
+  check "points: lowduty-pin2700's settings name lowduty's corpus, the pinned library and the pin" \
+    "$(t26 fresh-metal 'e15_point lowduty-pin2700; echo "$E15_P_SETTINGS"')" \
+    "point=lowduty-pin2700 corpus=lowduty library=src/e24/library/library-pin2700.json template=template/workspace.img image_mb=256 dataset_mib=0 dataset_seed=1 scan_classes= scan_cmd= pin_khz=2700000"
+  check "points: midduty under E26=1 names its corpus" \
+    "$(t26 fresh-metal "e15_point midduty; $fields")" \
+    "e24-resident e24-sbx e24-lease control|midduty|src/e15/commands/library.json|template/workspace.img|template|256|0|1|||0|unset|unset"
+  check "points: midduty's settings (no pin)" "$(t26 fresh-metal 'e15_point midduty; echo "$E15_P_SETTINGS"')" \
+    "point=midduty corpus=midduty library=src/e15/commands/library.json template=template/workspace.img image_mb=256 dataset_mib=0 dataset_seed=1 scan_classes= scan_cmd="
+  check "points: midduty's corpus is /srv/e15/corpora/midduty on the rig root (where midduty.sh writes it)" \
+    "$(env -u E17B E24=1 E26=1 E15_HOST_PROFILE=fresh-metal E15_ROOT=/srv/e15 E15_TEST_PINS="$TMP/e24-test-pins.sh" bash -c 'source "$1"; source "$2"; e15_point midduty; echo "$E15_CORPORA/$E15_P_CORPUS $E15_P_LIBRARY"' _ "$RIG/lib.sh" "$RIG/points.sh" 2>&1)" \
+    "/srv/e15/corpora/midduty /srv/e15/src/e15/commands/library.json"
+  check "points: E26=1 alone (E24 not set by the caller) resolves both points the same" \
+    "$(t17m fresh-metal unset "e15_point lowduty-pin2700; $fields; e15_point midduty; $fields" E26=1 | tr '\n' ' ')" \
+    "e24-resident e24-sbx e24-lease control|lowduty|src/e24/library/library-pin2700.json|template/workspace.img|template|256|0|1|||0|2700000|unset e24-resident e24-sbx e24-lease control|midduty|src/e15/commands/library.json|template/workspace.img|template|256|0|1|||0|unset|unset "
+  check "points: both refused without E26 (E24=1, E17B=1, unset) and on aws-prelim under E26=1" \
+    "$(t24 fresh-metal 'for p in lowduty-pin2700 midduty; do e15_point $p || printf "unknown "; e15_point_arms $p || printf "unknown "; done')/$(t17m fresh-metal 1 'for p in lowduty-pin2700 midduty; do e15_point $p || printf "unknown "; done')/$(t17m fresh-metal unset 'for p in lowduty-pin2700 midduty; do e15_point $p || printf "unknown "; done')/$(t26 aws-prelim 'for p in lowduty-pin2700 midduty; do e15_point $p || printf "unknown "; done')" \
+    "unknown unknown unknown unknown /unknown unknown /unknown unknown /unknown unknown "
+  check "points: an E26=0 is not E26=1 (both refused)" \
+    "$(t24 fresh-metal 'for p in lowduty-pin2700 midduty; do e15_point $p || printf "unknown "; done' E26=0)" "unknown unknown "
+  check "points: pin2700 and lowduty unchanged with E26=1 (point_sig: lowduty's golden, pin2700's E24-only sig, before and after the E26 points)" \
+    "$(t26 fresh-metal 'e15_point_sig lowduty; e15_point_sig pin2700; e15_point_sig lowduty-pin2700 >/dev/null; e15_point_sig midduty >/dev/null; e15_point_sig lowduty; e15_point_sig pin2700; e15_point_sig default' | tr '\n' ' ')" \
+    "$(sed -n 's/^point_sig=//p' "$GOLD/point-lowduty.txt") $(t24 fresh-metal 'e15_point_sig pin2700') $(sed -n 's/^point_sig=//p' "$GOLD/point-lowduty.txt") $(t24 fresh-metal 'e15_point_sig pin2700') $(sed -n 's/^point_sig=//p' "$GOLD/point-default.txt") "
+  check "points: lowduty and pin2700 arms unchanged with E26=1" \
+    "$(t26 fresh-metal 'e15_point_arms lowduty; e15_point_arms pin2700' | tr '\n' '/')" \
+    "$(t24 fresh-metal 'e15_point_arms lowduty; e15_point_arms pin2700' | tr '\n' '/')"
+  s=$(t26 fresh-metal 'e15_point lowduty-pin2700; echo "$E15_P_SETTINGS"')
+  check "points: the E26 points' point_sigs are their settings' sha256, apart from each other and from lowduty, pin2700, default" \
+    "$([ "$(t26 fresh-metal 'e15_point_sig lowduty-pin2700')" = "$(sha_s "$s")" ] && echo sig-of-settings)/$(t26 fresh-metal 'for p in lowduty-pin2700 midduty lowduty pin2700 default; do e15_point_sig $p; done' | sort -u | grep -cE '^[0-9a-f]{64}$')" \
+    "sig-of-settings/5"
+  check "points: E15_P_PIN_KHZ does not leak from lowduty-pin2700 into the next point, and midduty never sets it" \
+    "$(t26 fresh-metal 'for p in lowduty midduty default pin2700 lowduty-pin2700; do e15_point lowduty-pin2700; e15_point midduty; e15_point lowduty-pin2700; e15_point $p; printf "%s " "${E15_P_PIN_KHZ-unset}"; done')" \
+    "unset unset unset 2700000 2700000 "
+  check "points: setup.sh's template list is unchanged under E26=1 (both points run the default template)" \
+    "$(t26 fresh-metal 'e15_templates' | tr '\n' ' ')" "default mem512 "
+  check "points: midduty.sh's test passes" \
+    "$(bash "$RIG/../../e26-clock-cells/extract/test_midduty.sh" >"$TMP/e26-midduty-test.out" 2>&1 && echo pass || echo fail)" "pass"
+}
+test_e26_points
+# <<< E26 Task 3 <<<
 check "ship-300-l2: record.py judges its footprint drift as the other lease arms (RESIDENT)" \
   "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import record; print("ship-300-l2" in record.RESIDENT)' "$RIG/../analysis" 2>&1)" "True"
 rm -rf "$RS" "$RSS"
