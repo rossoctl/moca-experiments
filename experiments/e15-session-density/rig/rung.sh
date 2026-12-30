@@ -53,6 +53,14 @@
 #                      copies the N=1 baseline it is judged on into its directory as baseline.json, at its start.
 #                      The worker's start banner must carry the arm's lease settings (e24-resident: SPEC §5's; e24-lease:
 #                      main's defaults, lease_fpr_order=4 and the 30 s cache drop), or the driver is not started.
+#   E26                E26=1 (implies E24=1; experiments/e26-clock-cells/SPEC.md §3, §9): on every rung the perf sampler
+#                      runs on, E26's captures over the same window: experiments/e26-clock-cells/rig/capture.sh
+#                      ($E26_RIG, lib.sh; checked before any host change) DIR WARMUP WINDOW starts from the same launch,
+#                      and runs cstate.sh (cpuidle-start.json, cpuidle-end.json, turbostat.txt, cstate.note) and
+#                      threadcpu.sh (threadcpu.jsonl, threadcpu.note) from the warm-up's end to the window's; it is
+#                      stopped at the rung's end as the perf sampler is. A missing or failing turbostat is a note in the
+#                      rung dir, never a rig error. With E26 unset nothing of this runs. E26_CAPTURE overrides the
+#                      script (tests).
 # The N=1 baseline is the pooled N1/baseline.json that baseline.sh writes (see "the N=1 baseline").
 #
 # Steps:
@@ -76,7 +84,8 @@
 #   6. params.json (every parameter, hashes, commits; unseeded_sessions) and analysis/record.py
 #
 # Output: /srv/e15/runs/<POINT>/<ARM>/N<N>[-<TAG>]/ with calls.jsonl sessions.jsonl
-# driver-cpu.jsonl samples.jsonl worker.log worker.env driver.log params.json record.json (and perf.jsonl under E24=1).
+# driver-cpu.jsonl samples.jsonl worker.log worker.env driver.log params.json record.json (and perf.jsonl under E24=1;
+# E26=1's captures, above).
 # Exit: 0 when record.json was written (whatever holds says), 1 on a rig error, 2 on bad usage.
 set -euo pipefail
 E15_PROG=rung.sh
@@ -237,6 +246,13 @@ PERF_ON=0
 if [ "${E24:-}" = 1 ] && [ "$ARM" != control ]; then
   PERF_ON=1
   [ -f "$PERFSAMPLE" ] || die "E24=1 samples perf on every rung, but there is no $PERFSAMPLE (run E24's sync.sh)"
+fi
+# E26 (E26=1): E26's captures on every rung the perf sampler runs on (capture.sh; see E26 above).
+E26_CAP_ON=0
+if [ "${E26:-}" = 1 ] && [ "$PERF_ON" = 1 ]; then
+  E26_CAP_ON=1
+  E26_CAPTURE=${E26_CAPTURE:-$E26_RIG/capture.sh}
+  [ -f "$E26_CAPTURE" ] || die "E26=1 captures C-states and per-thread CPU on every rung, but there is no $E26_CAPTURE (stage src/e26)"
 fi
 
 # --- the N=1 baseline (SPEC §8 condition 4) ----------------------------------------------------
@@ -424,6 +440,7 @@ rung_host_restore() {
 cleanup() {
   [ -z "${sampler_pid:-}" ] || kill "$sampler_pid" 2>/dev/null || true
   [ -z "${perf_pid:-}" ] || stop_perf
+  [ -z "${e26cap_pid:-}" ] || stop_e26cap
   [ -z "${watchdog_pid:-}" ] || kill "$watchdog_pid" 2>/dev/null || true
   [ -z "${driver_pid:-}" ] || kill "$driver_pid" 2>/dev/null || true
   stop_rung_units || true
@@ -435,6 +452,13 @@ stop_perf() {
   kill "$perf_pid" 2>/dev/null || true
   wait "$perf_pid" 2>/dev/null || true
   perf_pid=""
+}
+# stop_e26cap: E26's capture.sh; its SIGTERM handler ends cstate.sh's window (the end snapshot, turbostat) and
+# threadcpu.sh, and it exits once both have. Never fails.
+stop_e26cap() {
+  kill "$e26cap_pid" 2>/dev/null || true
+  wait "$e26cap_pid" 2>/dev/null || true
+  e26cap_pid=""
 }
 trap cleanup EXIT
 
@@ -733,6 +757,12 @@ if [ "$PERF_ON" = 1 ]; then
   bash "$PERFSAMPLE" "$DIR/perf.jsonl" "$WARMUP" "$WINDOW" &
   perf_pid=$!
 fi
+# E26: the captures over the same window (capture.sh DIR START_DELAY_S WINDOW_S), from the same launch.
+e26cap_pid=""
+if [ "$E26_CAP_ON" = 1 ]; then
+  bash "$E26_CAPTURE" "$DIR" "$WARMUP" "$WINDOW" &
+  e26cap_pid=$!
+fi
 MOCA_RELAY_EXEC_TOKEN=$(cat "$E15_SECRETS/exec.token") "$DRIVER" \
   --corpus "$CORPUS" --library "$LIBRARY" --seed "$SEED" --n "$N" \
   --warmup-s "$WARMUP" --window-s "$WINDOW" --spread-s "$SPREAD" --grace-s "$GRACE" \
@@ -762,6 +792,7 @@ kill "$sampler_pid" 2>/dev/null || true
 wait "$sampler_pid" 2>/dev/null || true
 sampler_pid=""
 [ -z "$perf_pid" ] || stop_perf
+[ -z "$e26cap_pid" ] || stop_e26cap
 
 # Time origin. The driver loads and validates the corpus and library (seconds for a full corpus)
 # before t0, so the pre-exec epoch is NOT within record.py's 2 s of t0. The driver's header

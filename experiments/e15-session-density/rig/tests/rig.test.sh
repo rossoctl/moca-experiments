@@ -5358,7 +5358,8 @@ SH
   chmod +x "$RS/bin/e26-worker" "$RS/e26/shim/bash" "$RS/e26/rootfs/bin/bash"
   echo seeded >"$RS/e26/template-ws/template/project/file"
   mkdir -p "$RS/e26/upper/e15-old-0-0"
-  e24rung e26-host E26=1 PATH="$e:$RSS:$STUB:$PATH" \
+  printf 'exit 0\n' >"$RS/e26cap-noop.sh" # E26's captures (Task 5) are tested below and in cstate.test.sh
+  e24rung e26-host E26=1 PATH="$e:$RSS:$STUB:$PATH" E26_CAPTURE="$RS/e26cap-noop.sh" \
     E26_START="e26-host start root=$RS/e26/rootfs slice=e15-host.slice quota=100% netns=e26-host ws=$RS/workspaces/e26-host/e26-banner-probe pid=4242" "$@"
 }
 test_e26_host_rung() {
@@ -5391,6 +5392,83 @@ test_e26_host_rung() {
 }
 test_e26_host_rung
 # <<< E26 Task 4 <<<
+# >>> E26 Task 5 >>>
+# --- sample.sh's core occupancy with SMT off (E26 X1; PLAN Task 5, ruling R2; constraints Review Focus 4) -------------
+# With SMT off the kernel offlines every second thread: 48 online CPUs, each its own thread_siblings_list ("0" .. "47":
+# the list names online siblings only), and 48 offline CPUs with a cpuN dir but no topology and no /proc/stat line. One
+# offline CPU (cpu48) is given a stale "0,48" list anyway: with no /proc/stat line it is never counted. Each single-
+# thread core's lo and hi are that CPU's own busy fraction: even CPUs 1.0, odd 0.5 -> lo 0.75, hi 0.75 (a pairing of
+# CPUs k and k+24, or a sum over two threads, would read hi 1 or 0.375). And the paired-SMT lines (the 4-CPU fixtures
+# above, under E24=1) are byte-identical to golden/e26-occ-paired.txt, written from sample.sh before Task 5.
+if [ -f "$RIG/sample.sh" ]; then
+  FS48="$TMP/fsys48"
+  for c in $(seq 0 95); do
+    mkdir -p "$FS48/devices/system/cpu/cpu$c"
+    if [ "$c" -lt 48 ]; then
+      mkdir -p "$FS48/devices/system/cpu/cpu$c/topology"
+      echo "$c" >"$FS48/devices/system/cpu/cpu$c/topology/thread_siblings_list"
+      echo 1 >"$FS48/devices/system/cpu/cpu$c/online"
+    else
+      echo 0 >"$FS48/devices/system/cpu/cpu$c/online"
+    fi
+  done
+  mkdir -p "$FS48/devices/system/cpu/cpu48/topology"
+  echo 0,48 >"$FS48/devices/system/cpu/cpu48/topology/thread_siblings_list"
+  pstat48() { # FILE ADD_EVEN ADD_ODD: cpu0..cpu47 at "user 100+u, idle 100+i" (u:i per parity), the total their sum
+    awk -v ae="$2" -v ao="$3" 'BEGIN {
+      split(ae, e, ":"); split(ao, o, ":")
+      for (c = 0; c < 48; c++) { u = 100 + (c % 2 ? o[1] : e[1]); i = 100 + (c % 2 ? o[2] : e[2]); tu += u; ti += i
+        l = l sprintf("cpu%d %d 0 0 %d 0 0 0 0 0 0\n", c, u, i) }
+      printf "cpu  %d 0 0 %d 0 0 0 0 0 0\n%sintr 1 2 3\nctxt 4\n", tu, ti, l }' >"$1"
+  }
+  pstat48 "$P24/stat48-0" 0:0 0:0
+  pstat48 "$P24/stat48-1" 100:0 50:50 # even CPUs busy 1.0, odd 0.5
+  check "sample core occupancy, SMT off: 48 online CPUs each its own sibling list -> lo = hi = the mean busy fraction 0.75" \
+    "$(OCC_BASE="$P24/stat48-0" occ24 "$P24/stat48-1" E24=1 E15_SYS="$FS48")" "-|0.75/0.75"
+  occ48=$OCC_L2
+  check "sample core occupancy, SMT off: the line is the paired line's shape (only the two values differ)" \
+    "$(printf '%s' "$occ48" | sed -E 's/"host_cpu_busy_pct":[0-9.]+,//; s/,"core_occ_lo":[0-9.]+,"core_occ_hi":[0-9.]+//')" \
+    "$(occ24 "$P24/stat-half" E24=1 >/dev/null; printf '%s' "$OCC_L2" | sed -E 's/"host_cpu_busy_pct":[0-9.]+,//; s/,"core_occ_lo":[0-9.]+,"core_occ_hi":[0-9.]+//')"
+  gp=""
+  for s in stat-one stat-half stat-3q; do
+    occ24 "$P24/$s" E24=1 >/dev/null
+    gp+="$s $OCC_L2"$'\n'
+  done
+  OCC_BASE="$P24/stat0-io" occ24 "$P24/stat-io" E24=1 >/dev/null
+  gp+="stat-io $OCC_L2"$'\n'
+  check "sample core occupancy, paired SMT (siblings 0,2 and 1,3): every E24=1 line byte-identical to golden/e26-occ-paired.txt" \
+    "$(printf '%s' "$gp" | diff - "$RIG/tests/golden/e26-occ-paired.txt" >/dev/null && echo same || printf '%s' "$gp")" "same"
+  rm -f "$P24/meminfo" "$OUT24"
+fi
+# --- rung.sh's E26 hook: under E26=1, capture.sh (E26's C-state and per-thread CPU captures) starts with the driver
+# from the same launch as the perf sampler, DIR the rung dir, START_DELAY_S the warm-up, WINDOW_S the window, and is
+# stopped at the rung's end. The stub records its pid and argv, signals the driver stub (STUB_DRIVER_WAIT) and waits
+# an hour. With E26 unset, nothing; with E26=1 and no capture.sh, the rung is refused before the worker starts.
+test_e26_rung_captures() {
+  local cap="$RS/e26cap.sh" clog="$RS/e26cap-args.log" cdir="$RS/runs/default/e24-sbx/N1" cpid cargs rc
+  cat >"$cap" <<SH
+echo "\$\$ \$*" >>"$clog"
+: >"\$STUB_DRIVER_WAIT"
+exec sleep 3600 # timing: never fires; the rung stops the capture at its end
+SH
+  rm -f "$clog" "$TMP/cap-wait"
+  mkfifo "$TMP/cap-wait"
+  e24rung e24-sbx E26=1 E26_CAPTURE="$cap" E15_WARMUP_S=7 E15_WINDOW_S=11 STUB_DRIVER_WAIT="$TMP/cap-wait"
+  rc=$?
+  read -r cpid cargs <"$clog"
+  check "rung under E26: capture.sh starts with the driver: DIR the rung dir, START_DELAY_S the warm-up, WINDOW_S the window" \
+    "$rc/$(grep -c . "$clog")/$cargs" "0/1/$cdir 7 11"
+  check "rung under E26: the capture is stopped at the rung's end" "$(kill -0 "$cpid" 2>/dev/null && echo running || echo stopped)" "stopped"
+  rm -f "$clog"
+  e24rung e24-sbx E26_CAPTURE="$cap"
+  check "rung with E26 unset (E24=1): no capture (and the rung runs, exit 0)" "$?/$([ -e "$clog" ] && echo ran || echo none)" "0/none"
+  e24rung e24-sbx E26=1 E26_CAPTURE="$RS/no-such-capture.sh"
+  check "rung under E26 without capture.sh: refused before the worker or the driver starts" \
+    "$?/$(grep -c '^worker-start\|^driver$' "$SORD")/$(grep -c 'no-such-capture.sh' "$TMP/ship-rung.out")" "1/0/1"
+  rm -f "$TMP/cap-wait"
+}
+test_e26_rung_captures
+# <<< E26 Task 5 <<<
 check "ship-300-l2: record.py judges its footprint drift as the other lease arms (RESIDENT)" \
   "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import record; print("ship-300-l2" in record.RESIDENT)' "$RIG/../analysis" 2>&1)" "True"
 rm -rf "$RS" "$RSS"

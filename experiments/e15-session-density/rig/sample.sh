@@ -16,7 +16,10 @@
 #                       from the total; CPUs with the same $E15_SYS thread_siblings_list are one core. Per core,
 #                       lo = max(b) of its threads and hi = min(1, sum b), each averaged over the cores. Absent on
 #                       the first sample, and when no CPU has a topology file. With E24 unset (or anything but 1)
-#                       neither field is written and the line is as before
+#                       neither field is written and the line is as before. SMT off (E26 X1): the kernel offlines the
+#                       second threads, whose cpuN has no topology and no /proc/stat line, so they are never counted;
+#                       each online CPU's list names itself only, so each is a core of one thread, with lo = hi = its
+#                       own b (rig.test.sh "SMT off"; ruling R2 of E26's PLAN Task 5)
 #   slice_mem_bytes     memory.current of the worker slice (e15.slice/e15-vms.slice: worker + VMs)
 #   slice_cpu_usec      cpu.stat usage_usec of the same slice (cumulative)
 #   e15_mem_bytes       memory.current of e15.slice (worker slice + relay + null-responder)
