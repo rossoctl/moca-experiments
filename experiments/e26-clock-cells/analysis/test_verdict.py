@@ -243,7 +243,7 @@ def test_age_check_stationary_and_growing(tmp_path):
 
     # next_action: one re-run at double the warm-up, then a halt on a second failure
     rd = {768: r("hold", 1, age={1: [False]})}
-    assert V.next_action(rd, CP, 768) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2}
+    assert V.next_action(rd, CP, 768) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2, "tag": "w2"}
     rd = {768: r("hold", 1, age={1: [False, True]})}
     assert V.next_action(rd, CP, 768) == {"do": "rung", "n": 1024, "seed": 1}
     rd = {768: r("hold", 1, age={1: [False, False]})}
@@ -319,7 +319,7 @@ def test_cli_age_rerun_dir_replaces_first(tmp_path):
     arm.mkdir()
     seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), 2.0, arm="e24-resident")
     rc, out, _ = run_cli("next", "Cp", "e24-resident", arm, *CP)
-    assert rc == 0 and json.loads(out) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2}
+    assert rc == 0 and json.loads(out) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2, "tag": "w2"}
     rc, out, _ = run_cli("range", "Cp", "e24-resident", arm, *CP)
     assert json.loads(out) == {"lo": None, "hi": None, "labelled": None}  # the invalid run's fail does not count
     seed_dir(arm, age_dir(arm, "N768-w2", flat_vms(7200), warmup=7200), 1.0, arm="e24-resident")
@@ -353,3 +353,137 @@ def test_cli_unreadable_age_check_is_rig_error(tmp_path):
     os.remove(os.path.join(d, "worker.log"))
     rc, out, err = run_cli("next", "Cp", "e24-resident", arm, *CP)
     assert rc == 3 and "age check" in err
+
+
+# --- fix round 1: rig errors before gating, re-run checks, the drift repeat --------------------------------------------
+
+def set_json(d, name, **kv):
+    with open(os.path.join(d, name)) as f:
+        obj = json.load(f)
+    obj.update(kv)
+    jdump(obj, d, name)
+
+
+def test_cli_guard_error_not_masked_by_age_check(tmp_path):
+    """The review probe: a resident guard rig error on a run whose age check fails is still a rig error."""
+    for a in ("e24-resident", "e24-lease"):
+        arm = tmp_path / a
+        arm.mkdir()
+        seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), arm=a,
+                 rig_error="resident guard: lease ends idle=3")
+        rc, out, err = run_cli("next", "Cp", a, arm, *CP)
+        assert rc == 3 and out == "" and "resident guard" in err, (a, rc, out, err)
+
+
+def test_cli_guard_error_not_masked_by_drift(tmp_path):
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    d = seed_dir(arm, "N768", 1.0, arm="e24-resident", rig_error="resident guard: guard blind: no worker stats")
+    set_json(d, "params.json", warmup_s=1200)
+    set_json(d, "record.json", repeat_required=True)
+    rc, out, err = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 3 and "guard blind" in err
+
+
+def test_cli_lease_gets_the_age_check(tmp_path):
+    arm = tmp_path / "e24-lease"
+    arm.mkdir()
+    seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), arm="e24-lease")
+    rc, out, _ = run_cli("next", "Cp", "e24-lease", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2, "tag": "w2"}
+    sbx = tmp_path / "e24-sbx"
+    sbx.mkdir()
+    seed_dir(sbx, age_dir(sbx, "N768", grow_vms(3600), warmup=3600), arm="e24-sbx")
+    rc, out, _ = run_cli("next", "Cp", "e24-sbx", sbx, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rung", "n": 1024, "seed": 1}  # no age check on sbx
+
+
+def test_cli_rerun_warmup_must_double(tmp_path):
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), arm="e24-resident")
+    seed_dir(arm, age_dir(arm, "N768-w2", flat_vms(3600), warmup=3600), arm="e24-resident")
+    rc, _, err = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 3 and "warm-up" in err
+
+
+def test_cli_seed_in_params_must_match_dir_name(tmp_path):
+    arm = tmp_path / "e24-sbx"
+    arm.mkdir()
+    seed_dir(arm, "N768", 1.0)
+    seed_dir(arm, "N768-s2", 1.0, seed=3)
+    rc, _, err = run_cli("next", "Cp", "e24-sbx", arm, *CP)
+    assert rc == 3 and "seed" in err
+
+
+def test_incomplete_rerun_halts(tmp_path):
+    assert V.next_action({768: {"reading": None, "seeds": [], "incomplete": [1]}}, CP, 768) == {
+        "do": "halt", "n": 768, "seed": 1, "why": "incomplete rerun"}
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), arm="e24-resident")
+    os.makedirs(os.path.join(str(arm), "N768-w2"))  # the chain started the re-run; it left no record.json
+    rc, out, _ = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "halt", "n": 768, "seed": 1, "why": "incomplete rerun"}
+
+
+def test_drift_repeat_once_then_counted(tmp_path):
+    """R13: a 1200 s rung whose record.json says repeat_required (E15 record.py's footprint drift) is re-run once at
+    double the warm-up and K; the repeat counts whatever its own drift."""
+    rd = {768: {"reading": None, "seeds": [], "drift": [1]}}
+    assert V.next_action(rd, CP, 768) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2, "k_x": 2,
+                                          "tag": "repeat"}
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    d = seed_dir(arm, "N768", 2.0, arm="e24-resident")
+    set_json(d, "params.json", warmup_s=1200)
+    set_json(d, "record.json", repeat_required=True)
+    rc, out, _ = run_cli("next", "H", "e24-resident", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rerun", "n": 768, "seed": 1, "warmup_x": 2, "k_x": 2,
+                                           "tag": "repeat"}
+    rc, out, _ = run_cli("range", "H", "e24-resident", arm, *CP)
+    assert json.loads(out) == {"lo": None, "hi": None, "labelled": None}  # the drifting run does not count
+    r2 = seed_dir(arm, "N768-repeat", 1.0, arm="e24-resident")
+    set_json(r2, "params.json", warmup_s=2400)
+    set_json(r2, "record.json", repeat_required=True)  # drifts again: counted all the same
+    rc, out, _ = run_cli("next", "H", "e24-resident", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rung", "n": 1024, "seed": 1}
+    rc, out, _ = run_cli("range", "H", "e24-resident", arm, *CP)
+    assert json.loads(out) == {"lo": 768, "hi": 768, "labelled": None}
+
+
+def test_drift_not_judged_at_3600(tmp_path):
+    """At 3600 s and more the age check replaces the drift repeat (SPEC §6)."""
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    d = seed_dir(arm, age_dir(arm, "N768", flat_vms(3600), warmup=3600), arm="e24-resident")
+    set_json(d, "record.json", repeat_required=True)
+    rc, out, _ = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rung", "n": 1024, "seed": 1}
+    sbx = tmp_path / "e24-sbx"  # an arm without the age check: the warm-up alone keeps the repeat out
+    sbx.mkdir()
+    d = seed_dir(sbx, "N768", 1.0)
+    set_json(d, "params.json", warmup_s=3600)
+    set_json(d, "record.json", repeat_required=True)
+    rc, out, _ = run_cli("next", "Cp", "e24-sbx", sbx, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rung", "n": 1024, "seed": 1}
+
+
+def test_cli_rerun_without_reason_is_rig_error(tmp_path):
+    arm = tmp_path / "e24-sbx"
+    arm.mkdir()
+    seed_dir(arm, "N768", 1.0)
+    r2 = seed_dir(arm, "N768-repeat", 1.0)
+    set_json(r2, "params.json", warmup_s=200)
+    rc, _, err = run_cli("next", "Cp", "e24-sbx", arm, *CP)
+    assert rc == 3 and "needed none" in err
+
+
+def test_guard_error_not_masked_by_incomplete_rerun(tmp_path):
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    seed_dir(arm, age_dir(arm, "N768", grow_vms(3600), warmup=3600), arm="e24-resident",
+             rig_error="resident guard: lease ends idle=3")
+    os.makedirs(os.path.join(str(arm), "N768-w2"))
+    rc, out, err = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 3 and "resident guard" in err

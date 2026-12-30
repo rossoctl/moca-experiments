@@ -3,15 +3,20 @@ Stdlib only.
 
   python3 verdict.py next  PART ARM OUT_DIR [--start N] [--tag TAG] LADDER...
       -> the chain's next action as one JSON line: {"do": "rung"|"seed"|"rerun"|"stop"|"halt", "n", "seed"}
-         ("rerun" adds "warmup_x": 2; "stop" and "halt" add "why")
+         ("rerun" adds "warmup_x": 2, "tag" (the re-run dir's tag) and, for the drift repeat, "k_x": 2; "stop" and
+         "halt" add "why")
   python3 verdict.py range PART ARM OUT_DIR [--start N] [--tag TAG] LADDER...
       -> ladder_range of the rungs' readings as one JSON line: {"lo", "hi", "labelled"}
   Exit 3 on a rig error (E24's RigError: a verdict file carrying a rig error, the resident guard among them, a
-  missing input, seeds judged on different baselines, an age check that cannot be read), the reason on stderr.
+  missing input, seeds judged on different baselines, an age check that cannot be read, a params seed that is not
+  the dir name's, a re-run whose warm-up is not WARMUP_X times its first run's or that has no reason to exist), the
+  reason on stderr.
 
-OUT_DIR is the arm's run dir (E15's runs/<point>/<arm>); a rung's seed dirs are N<n>[-TAG][-w2][-s<seed>], seed 1
-without the -s part (E24's chain.sh: tag s<seed> for every seed but 1), -w2 the age check's re-run at double the
-warm-up. Only dirs with a record.json, at a ladder rung and of the part's seeds (seeds_for) are read.
+OUT_DIR is the arm's run dir (E15's runs/<point>/<arm>); a rung's seed dirs are N<n>[-TAG][-w2|-repeat][-s<seed>],
+seed 1 without the -s part (E24's chain.sh: tag s<seed> for every seed but 1); -w2 is the age check's re-run at double
+the warm-up, -repeat the footprint-drift repeat at double the warm-up and K (E15 ladder.sh's tag for it). Only dirs
+with a record.json, at a ladder rung and of the part's seeds (seeds_for) are read; a re-run dir without a
+record.json (an incomplete re-run) halts.
 
 Seeds (SPEC §4.1): T runs seeds 7, 8, 9 at every rung of its ladder, the ladder's last rung only when the one below
 it does not read fail (§6.5: 320 and 1280). The other parts climb on seed 1 from the start rung; a within-noise rung
@@ -24,6 +29,15 @@ Age check (SPEC §6.1, in place of E24's footprint-drift repeat for warm-ups of 
 rung with params.json's warmup_s >= AGE_MIN_WARMUP_S, the median live-VM age in each third of the window must change
 by less than AGE_MAX_CHANGE from the first third to the last. An invalid seed run is re-run once at double the warm-up
 (-w2), which then counts in its place if its own check passes; a second failure halts.
+
+Footprint-drift repeat (E24 SPEC §4.1, E15 SPEC §5.7; for warm-ups below AGE_MIN_WARMUP_S, i.e. 1200 s): E15's
+record.py footprint_drift sets record.json's repeat_required on the resident-type arms (its RESIDENT, e24-resident and
+e24-lease among them) when the summed VM memory grows by more than 10% over the window. Such a first run is not
+counted; it is re-run once at double the warm-up with K doubled (-repeat), as E15's ladder.sh does, and the repeat
+counts whatever its own drift.
+
+Every run's verdict file is checked for a rig error (the resident guard's among them) before any age or drift
+gating, so an invalid run can never hide one.
 """
 import argparse
 import json
@@ -41,11 +55,13 @@ UNREAD = "unread"
 SEEDS = {"T": [7, 8, 9]}  # SPEC §6.5
 DEFAULT_SEEDS = [1, 2, 3]
 MAX_SEEDS = 3
-AGE_ARMS = ("e24-resident",)  # SPEC §6.1: "each resident rung"
+AGE_ARMS = ("e24-resident", "e24-lease")  # ruling R12: lease VMs persist too; sbx VMs live one command
 AGE_MIN_WARMUP_S = 3600  # SPEC §6: the age check replaces the drift repeat for 3600 s and 7200 s warm-ups
 AGE_MAX_CHANGE = 0.10  # valid when the median age changes by less than this, first third to last
-RERUN_TAG = "w2"
+AGE_TAG = "w2"  # the age check's re-run
+DRIFT_TAG = "repeat"  # the footprint-drift repeat (E15 ladder.sh's tag)
 WARMUP_X = 2
+K_X = 2  # the drift repeat's K multiplier (E15 ladder.sh, fresh-metal)
 EXIT_RIG_ERROR = 3
 
 
@@ -68,6 +84,16 @@ def _seed_of(d):
     return int(m.group(1)) if m else 1
 
 
+def verdict_ok(d):
+    """E24's verdict file of run d: RigError when it is missing, carries a rig error or a tripped guard."""
+    v = judge._read_json(os.path.join(d, judge.VERDICT))
+    if v.get("rig_error"):
+        raise RigError("%s: %s" % (d, v["rig_error"]))
+    if (v.get("guard") or {}).get("ok") is False:
+        raise RigError("%s: resident guard tripped" % d)
+    return v
+
+
 def _baseline_key(b):
     return b.get("global_median_ms"), b.get("class_medians") or {}
 
@@ -84,11 +110,7 @@ def rung_reading(rung_dirs):
         seed = _seed_of(d)
         if seed in seed_calls:
             raise RigError("%s: seed %d counted twice" % (d, seed))
-        v = judge._read_json(os.path.join(d, judge.VERDICT))
-        if v.get("rig_error"):
-            raise RigError("%s: %s" % (d, v["rig_error"]))
-        if (v.get("guard") or {}).get("ok") is False:
-            raise RigError("%s: resident guard tripped" % d)
+        verdict_ok(d)
         params = judge._read_json(os.path.join(d, "params.json"))
         b = judge._read_json(judge._baseline_path(d, params))
         if base is None:
@@ -147,14 +169,20 @@ def _more(n, got, seeds):
     return {"do": "seed" if run else "rung", "n": n, "seed": left[0]}
 
 
-def _age_action(readings):
-    """A re-run or a halt for the lowest rung whose seed's last age check failed, else None."""
+def _rerun_action(readings):
+    """For the lowest rung that needs one: a halt for an incomplete re-run or a second failed age check, else the age
+    check's re-run, else the drift repeat; None when no rung needs any."""
     for n in sorted(readings):
-        for s, checks in sorted((readings[n].get("age") or {}).items()):
+        rd = readings[n]
+        for s in sorted(rd.get("incomplete") or ()):
+            return _halt(n, s, "incomplete rerun")
+        for s, checks in sorted((rd.get("age") or {}).items()):
             if checks and checks[-1] is False:
                 if len(checks) >= 2:
                     return _halt(n, s, "age check failed twice")
-                return {"do": "rerun", "n": n, "seed": s, "warmup_x": WARMUP_X}
+                return {"do": "rerun", "n": n, "seed": s, "warmup_x": WARMUP_X, "tag": AGE_TAG}
+        for s in sorted(rd.get("drift") or ()):
+            return {"do": "rerun", "n": n, "seed": s, "warmup_x": WARMUP_X, "k_x": K_X, "tag": DRIFT_TAG}
     return None
 
 
@@ -174,12 +202,15 @@ def _next_t(readings, ladder, i0, seeds):
 
 def next_action(readings, ladder, start, part=None):
     """The chain's next run for one part x arm. readings: {N: {"reading", "seeds": [counted seed, ...], "age":
-    {seed: [valid, ...] per run, the -w2 re-run last]}}; ladder: the part's rungs; start: the start rung.
+    {seed: [valid, ...] per run, the -w2 re-run last], "drift": [seed whose first run needs the drift repeat],
+    "incomplete": [seed with a re-run dir but no record.json]}}; ladder: the part's rungs; start: the start rung.
     {"do": "rung" (a rung's first seed), "seed" (another seed at a rung run), "rerun" (the same seed at warmup_x
-    times the warm-up), "stop" or "halt", "n", "seed"}: see the module docstring."""
-    age = _age_action(readings)
-    if age:
-        return age
+    times the warm-up, k_x times K for the drift repeat, into a dir tagged "tag"), "stop" or "halt", "n", "seed"}:
+    see the module docstring. An incomplete re-run (a -w2 or -repeat dir the chain left without a record.json) halts
+    with why "incomplete rerun": the chain must treat it as a rig error, never run it again over the old dir."""
+    rerun = _rerun_action(readings)
+    if rerun:
+        return rerun
     seeds = seeds_for(part)
     lo = min([ladder.index(n) for n in readings if n in ladder and readings[n].get("seeds")] + [ladder.index(start)])
     if part == "T":
@@ -253,55 +284,120 @@ def age_check(rung_dir):
 # --- the CLI ------------------------------------------------------------------------------------------------------------
 
 def _dir_re(tag):
-    return re.compile(r"^N(\d+)%s(-%s)?(?:-s(\d+))?$" % ("-" + re.escape(tag) if tag else "", RERUN_TAG))
+    return re.compile(r"^N(\d+)%s(?:-(%s|%s))?(?:-s(\d+))?$" % ("-" + re.escape(tag) if tag else "", AGE_TAG, DRIFT_TAG))
 
 
 def seed_runs(out_dir, ladder, seeds, tag=None):
-    """{N: {seed: [first run's dir, the -w2 re-run's dir]}} (each when present) of OUT_DIR's complete rung dirs (with a
-    record.json) at the ladder's rungs and of the given seeds."""
+    """{N: {seed: {"first": dir, "rerun": dir, "kind": AGE_TAG|DRIFT_TAG, "incomplete": bool}}} (keys when present)
+    of OUT_DIR's rung dirs at the ladder's rungs and of the given seeds. A first run counts only with a record.json;
+    a re-run dir without one is "incomplete". RigError when a seed has both re-run kinds."""
     rx, out = _dir_re(tag), {}
     for name in sorted(os.listdir(out_dir)):
         m = rx.match(name)
         d = os.path.join(out_dir, name)
-        if not m or not os.path.isfile(os.path.join(d, "record.json")):
+        if not m or not os.path.isdir(d):
             continue
-        n, rerun, seed = int(m.group(1)), bool(m.group(2)), int(m.group(3) or 1)
+        n, kind, seed = int(m.group(1)), m.group(2), int(m.group(3) or 1)
         if n not in ladder or seed not in seeds:
             continue
-        runs = out.setdefault(n, {}).setdefault(seed, [None, None])
-        runs[1 if rerun else 0] = d
-    return {n: {s: [d for d in r if d] for s, r in by.items()} for n, by in out.items()}
+        done = os.path.isfile(os.path.join(d, "record.json"))
+        runs = out.setdefault(n, {}).setdefault(seed, {})
+        if kind is None:
+            if done:
+                runs["first"] = d
+            continue
+        if "kind" in runs:
+            raise RigError("N%d seed %d: both a -%s and a -%s re-run" % (n, seed, runs["kind"], kind))
+        runs.update(kind=kind, rerun=d, incomplete=not done)
+    return out
+
+
+def _params(d):
+    return judge._read_json(os.path.join(d, "params.json"))
+
+
+def _warmup(d):
+    w = _params(d).get("warmup_s")
+    if not isinstance(w, (int, float)) or isinstance(w, bool):
+        raise RigError("%s: params.json has no warmup_s" % d)
+    return w
+
+
+def _check_seed(d, seed):
+    s = _params(d).get("seed")
+    if s is not None and s != seed:
+        raise RigError("%s: params.json's seed %s is not the dir name's %d" % (d, s, seed))
 
 
 def _needs_age(d, arm):
-    if arm not in AGE_ARMS:
-        return False
-    w = judge._read_json(os.path.join(d, "params.json")).get("warmup_s")
-    return isinstance(w, (int, float)) and w >= AGE_MIN_WARMUP_S
+    return arm in AGE_ARMS and _warmup(d) >= AGE_MIN_WARMUP_S
+
+
+def _needs_drift(d):
+    """E15 record.py's repeat_required on a run whose warm-up is below the age check's (a 1200 s rung)."""
+    return _warmup(d) < AGE_MIN_WARMUP_S and judge._read_json(os.path.join(d, "record.json")).get(
+        "repeat_required") is True
+
+
+def _age(d):
+    a = age_check(d)
+    if a["valid"] is None:
+        raise RigError("%s: age check: %s" % (d, a["reason"]))
+    return a["valid"]
+
+
+def _counted(n, s, runs, arm, age, drift):
+    """The seed's counted dir (None when it is not counted yet), filling age[s] and drift. RigError on a re-run with
+    the wrong warm-up, kind or no reason."""
+    first, rerun, kind = runs.get("first"), runs.get("rerun"), runs.get("kind")
+    for d in (first, rerun):
+        if d:
+            verdict_ok(d)
+            _check_seed(d, s)
+    if first is None:
+        raise RigError("N%d seed %d: a re-run (%s) without its first run" % (n, s, rerun))
+    if rerun and _warmup(rerun) != WARMUP_X * _warmup(first):
+        raise RigError("%s: warm-up %s is not %d x the first run's %s" % (rerun, _warmup(rerun), WARMUP_X,
+                                                                        _warmup(first)))
+    if _needs_age(first, arm):
+        if rerun and kind != AGE_TAG:
+            raise RigError("%s: an age-checked rung's re-run must be -%s" % (rerun, AGE_TAG))
+        age[s] = [_age(first)]
+        if rerun:
+            age[s].append(_age(rerun))
+            return rerun if age[s][-1] else None
+        return first if age[s][-1] else None
+    if _needs_drift(first):
+        if rerun is None:
+            drift.append(s)
+            return None
+        if kind != DRIFT_TAG:
+            raise RigError("%s: a drift repeat must be -%s" % (rerun, DRIFT_TAG))
+        return rerun  # counted whatever its own drift, as E15's ladder.sh counts it
+    if rerun:
+        raise RigError("%s: a re-run of a run that needed none" % rerun)
+    return first
 
 
 def collect(part, arm, out_dir, ladder, tag=None):
-    """{N: rung_reading + "age": {seed: [valid, ...]}} for every ladder rung OUT_DIR has a run of. A seed's counted
-    run is its last one whose age check passed or was not needed; a seed whose last run failed it is not counted.
-    RigError when an age check cannot be read."""
+    """{N: rung_reading + "age": {seed: [valid, ...]}, "drift": [seed], "incomplete": [seed]} for every ladder rung
+    OUT_DIR has a run of (see _counted for which run of a seed counts). RigError as the module docstring lists."""
     out = {}
     for n, by in sorted(seed_runs(out_dir, ladder, seeds_for(part), tag).items()):
-        counted, age = [], {}
+        counted, age, drift, incomplete = [], {}, [], []
         for s, runs in sorted(by.items()):
-            use = None
-            for d in runs:
-                if _needs_age(d, arm):
-                    a = age_check(d)
-                    if a["valid"] is None:
-                        raise RigError("%s: age check: %s" % (d, a["reason"]))
-                    age.setdefault(s, []).append(a["valid"])
-                    use = d if a["valid"] else None
-                else:
-                    use = d
+            if runs.get("incomplete"):
+                if runs.get("first"):
+                    verdict_ok(runs["first"])
+                incomplete.append(s)
+                continue
+            if not runs.get("first") and not runs.get("rerun"):
+                continue  # a first run without a record.json: not run yet
+            use = _counted(n, s, runs, arm, age, drift)
             if use:
                 counted.append(use)
         rd = rung_reading(counted) if counted else {"reading": None, "seeds": []}
-        rd["age"] = age
+        rd.update(age=age, drift=drift, incomplete=incomplete)
         out[n] = rd
     return out
 
