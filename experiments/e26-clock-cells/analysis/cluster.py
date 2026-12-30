@@ -95,6 +95,16 @@ def _worst_draws(groups, rng, draws=DRAWS):
     return [_draw_worst(groups, rng, by_seed) for _ in range(draws)]
 
 
+def has_interval(groups):
+    """True when the worst group's draws can vary: at least one seed has >= 2 clusters with calls in the worst group
+    (a seed's single cluster is redrawn every time, so with none the bootstrap repeats the point)."""
+    by = groups[worst_p95(groups)[0]]
+    per_seed = {}
+    for seed, _ in by:
+        per_seed[seed] = per_seed.get(seed, 0) + 1
+    return any(k >= 2 for k in per_seed.values())
+
+
 def _readable(seed_calls, baseline):
     """cluster_groups, or None when a long call has no trace or there is no long call."""
     if not _traced(seed_calls):
@@ -108,13 +118,14 @@ def cluster_reading(seed_calls, baseline):
     "call_lo", "call_hi"}. group/p95: the worst group; lo/hi: the session-cluster bootstrap's CI over DRAWS draws from
     random.Random(SEED), read by results_tables.robust_verdict; clusters/calls: the (seed, trace) clusters and long
     calls over all groups; call_lo/call_hi: E24's call bootstrap (results_tables.robust_reading), information.
-    When any group has fewer than 2 clusters no interval can be formed: lo and hi are None, the reading within noise.
+    When no seed has >= 2 clusters in the worst group (has_interval) no interval can be formed: lo and hi are None,
+    the reading within noise.
     None (unread) when there is no long call or a long call has no trace (old records)."""
     groups = _readable(seed_calls, baseline)
     if groups is None:
         return None
     group, p95 = worst_p95(groups)
-    if min(len(by) for by in groups.values()) < 2:
+    if not has_interval(groups):
         lo = hi = None
         reading = NOISE
     else:
@@ -149,7 +160,8 @@ def n_star_interval(rungs):
     n and censored are n_star's on the rungs' worst p95; per draw d, each rung's d-th draw from its own stream
     random.Random(SEED + N) gives that draw's points and N*. A censored draw counts at the ladder end (the lowest N
     for "<", the top for ">="); censored is the point's, else the side of the censored draws when more than 2.5% of
-    draws are censored (the larger side if both). All None when a rung is unread (cluster_reading's None)."""
+    draws are censored (the larger side if both). All None when a rung is unread (cluster_reading's None); lo and hi
+    None when a rung has no interval (has_interval: its draws would repeat its point)."""
     unread = {"n": None, "lo": None, "hi": None, "censored": None}
     ns = sorted(rungs)
     if not ns:
@@ -160,6 +172,8 @@ def n_star_interval(rungs):
         if groups[n] is None:
             return unread
     point = n_star([(n, worst_p95(groups[n])[1]) for n in ns])
+    if not all(has_interval(groups[n]) for n in ns):
+        return {"n": point["n"], "lo": None, "hi": None, "censored": point["censored"]}
     draws = {n: _worst_draws(groups[n], random.Random(SEED + n)) for n in ns}
     stars, below, above = [], 0, 0
     for d in range(DRAWS):
@@ -183,10 +197,13 @@ def equivalence(a, b):
     """SPEC §4.2: arms a and b (each (seed_calls, baseline)) at one rung. {"diff", "lo", "hi", "reading"}: diff is
     a's worst p95 minus b's; lo/hi the EQ_CI percentiles over DRAWS draws of the difference of the two resampled worst
     p95s (one random.Random(SEED), each draw a's then b's). equivalent when -DELTA <= lo and hi <= DELTA; a_ahead
-    (a's p95 lower) when hi < -DELTA; b_ahead when lo > DELTA; else inconclusive. All None when an arm is unread."""
+    (a's p95 lower) when hi < -DELTA; b_ahead when lo > DELTA; else inconclusive. All None when an arm is unread; lo and hi None and the reading inconclusive when an arm has no
+    interval (has_interval)."""
     ga, gb = _readable(*a), _readable(*b)
     if ga is None or gb is None:
         return {"diff": None, "lo": None, "hi": None, "reading": None}
+    if not (has_interval(ga) and has_interval(gb)):
+        return {"diff": worst_p95(ga)[1] - worst_p95(gb)[1], "lo": None, "hi": None, "reading": INCONCLUSIVE}
     rng = random.Random(SEED)
     sa, sb = _clusters_by_seed(ga), _clusters_by_seed(gb)
     diffs = [_draw_worst(ga, rng, sa) - _draw_worst(gb, rng, sb) for _ in range(DRAWS)]

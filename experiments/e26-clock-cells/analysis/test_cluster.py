@@ -138,3 +138,34 @@ def test_equivalence_readings():
     w = C.equivalence(spread(0.0), spread(0.05))
     assert w["reading"] == "inconclusive"
     assert w["lo"] < -C.DELTA < w["hi"]
+
+
+def test_one_trace_per_seed_reads_within_noise():
+    r = C.cluster_reading({7: [call("t", 1.10)], 8: [call("t", 1.12)]}, BASE)
+    assert r["clusters"] == 2
+    assert r["reading"] == "within noise"
+    assert r["lo"] is None and r["hi"] is None
+
+
+def test_single_cluster_minor_group_does_not_mask_reading():
+    calls = {1: [call("t%d" % t, 1.6) for t in range(40) for _ in range(3)] + [call("t0", 1.0, cls="odd")]}
+    r = C.cluster_reading(calls, BASE)
+    assert r["group"] == "build" and r["p95"] == 1.6
+    assert r["reading"] == "fail"
+    assert r["lo"] is not None and r["hi"] is not None
+
+
+def one_trace_rungs(level):
+    return ({7: [call("t", level)], 8: [call("t", level)]}, BASE)
+
+
+def test_n_star_interval_without_interval_has_no_bounds():
+    out = C.n_star_interval({192: one_trace_rungs(1.20), 256: rung(1.30)})
+    assert 220 < out["n"] < 230 and out["censored"] is None
+    assert out["lo"] is None and out["hi"] is None
+
+
+def test_equivalence_without_interval_is_inconclusive():
+    e = C.equivalence(one_trace_rungs(1.10), one_trace_rungs(1.10))
+    assert e["reading"] == "inconclusive"
+    assert e["diff"] == 0.0 and e["lo"] is None and e["hi"] is None
