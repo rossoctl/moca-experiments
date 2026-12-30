@@ -69,6 +69,46 @@ def test_fit_ignores_rows_outside_its_cells():
     assert p["sharing"]["rows"] == 11 and F.fit(rows + [wild])["sharing"]["rows"] == 12
 
 
+def test_fit_holds_out_the_residency_rows():
+    """SPEC §7: the 7 rungs with C-state residency check the calls/s proxy and are not fitted."""
+    rows = synthetic_rows()
+    # rows that would wreck every part if fitted: a clock 900 MHz off, an occupancy and a tail far off the hinge
+    held = [dict(rows[k], ts_c6_pct="40.0", busy_mhz=rows[k]["busy_mhz"] - 900.0, core_occ_lo=0.95,
+                 core_occ_hi=0.97) for k in (1, 4, 7)]
+    held += [dict(rows[-3], ts_c6_pct="30.0", worst_p95_rule4=3.0)]
+    p0, p = F.fit(rows), F.fit(rows + held)
+    assert p["clock"]["rows"] == p0["clock"]["rows"] == 12 and p["sharing"]["rows"] == 11
+    for part in ("occupancy", "clock", "sharing"):
+        for k, v in p0[part].items():
+            if isinstance(v, float):
+                assert p[part][k] == pytest.approx(v, rel=1e-9), (part, k)
+    assert F.has_residency({"ts_c6_pct": "72.30"}) and not F.has_residency({"ts_c6_pct": "–"})
+
+
+def test_fit_clock_uses_the_planned_inputs():
+    """Ruling R20: the clock term is fitted on what predict feeds it, the occupancy submodel's active cores and the
+    planned calls/s, not the rung's measured calls/s."""
+    rows = synthetic_rows()
+    for k, r in enumerate(rows):
+        r["calls_per_s"] = 1.7 * r["planned_calls_s"] + 3.0 + (k % 4) if "planned_calls_s" in r else 5.0
+    p = F.fit(rows)
+    for k in ("f1", "c", "d"):
+        assert p["clock"][k] == pytest.approx(TRUE[k], rel=0.01), k
+
+
+def test_hinge_needs_two_distinct_occupancies():
+    with pytest.raises(ValueError, match="at least 2 distinct"):
+        F.hinge([0.5, 0.5, 0.5], [0.1, 0.2, 0.3])
+
+
+def test_sbx_n_mem_does_not_subtract_standbys_twice():
+    # sbx's measured per-session MiB is the summed VM memory with the standbys in it (E24 RESULTS.md)
+    host = dict(FULL, mem_total_mib=8192 + 1536 + 2 * 20 + 20000.0)
+    mem = {"default": {"e24-sbx": 20.0, "e24-resident": 100.0}}
+    assert P.n_mem("default", "sbx", host, mem) == pytest.approx((20000 + 40) / 20.0)
+    assert P.n_mem("default", "resident-inf", host, mem) == pytest.approx(20000 / 100.0)
+
+
 def params_true():
     return {"cores": CORES,
             "occupancy": {"a": TRUE["a"], "b": TRUE["b"]},
@@ -238,8 +278,10 @@ def test_in_sample_report_on_e24():
     rows = F.load_rows()
     assert len(rows) == 71
     params = F.fit(F.attach_planned(rows, PL.load()))
-    for part in ("occupancy", "clock", "sharing"):
-        assert params[part]["rows"] > 0
+    held = [r for r in rows if F.has_residency(r)]
+    assert len(held) == 7  # the 5 N*-info and 2 N*-pwr rungs
+    assert params["clock"]["rows"] == params["occupancy"]["rows"] == 45 - 7
+    assert params["sharing"]["rows"] == 26
     out = P.predict(params, "default", "e24-resident", AB, FULL)
     lo, hi = out["range"]
     assert lo in AB and hi in AB and lo <= hi

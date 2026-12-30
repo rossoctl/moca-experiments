@@ -6,8 +6,11 @@ Three parts, each least squares:
   - occupancy (cells A, B, C): active cores = a x planned busy cores + b x planned calls/s. Active cores is the
     window's mean physical-core occupancy (midpoint of core_occ_lo and core_occ_hi) x 48; the planned figures come
     from planned.py (the driver's plan, keyed by point, N, seed and the rung's warm-up from its params.json);
-  - clock (cells A, B, C, shipped clocks): busy MHz = f1 - c x active cores - d x calls/s, on the rung's measured
-    active cores and calls/s (calls/s is the wake-up proxy; the ts_* C-state columns are a check, not fitted);
+  - clock (cells A, B, C, shipped clocks): busy MHz = f1 - c x active cores - d x calls/s, on the inputs predict
+    uses (ruling R20): the occupancy submodel's predicted active cores and the planned calls/s. calls/s is the
+    wake-up proxy;
+  - every row with C-state residency (ts_* columns, 7 rungs) is held out of all three parts: SPEC §7 has them check
+    the proxy (cstate_check), not fit it;
   - sharing (cell A', pinned, clock ratio 1): worst-group p95 - 1 = g(core occupancy) = g0 + s x max(0, occ - knee),
     the knee found by a grid over the measured occupancies, refined by golden section.
 fit() returns coefficients only (and row counts and residuals), never a row: predict.py reads nothing measured.
@@ -113,6 +116,8 @@ def hinge(x, y):
         return g0, s, k, math.fsum((v - g0 - s * a[1]) ** 2 for a, v in zip(A, y))
 
     xs = sorted(set(x))
+    if len(xs) < 2:
+        raise ValueError(f"the sharing term's knee needs at least 2 distinct core occupancies, got {len(xs)}")
     grid = []
     for i in range(len(xs) - 1):  # ten points between each pair of measured occupancies
         grid += [xs[i] + (xs[i + 1] - xs[i]) * j / 10.0 for j in range(10)]
@@ -136,24 +141,37 @@ def hinge(x, y):
     return min(ref, key=lambda r: r[3])
 
 
+def has_residency(row):
+    """A rung with turbostat C-state residency (ts_* columns): SPEC §7's proxy check, held out of every fit."""
+    return _num(row.get("ts_c6_pct")) is not None
+
+
 def fit(points):
-    """points: dicts with cell, planned_busy and planned_calls_s (A, B, C), calls_per_s, core_occ_lo/hi, busy_mhz,
-    worst_p95_rule4. Returns M's coefficients."""
-    abc = [r for r in points if r["cell"] in CLOCK_CELLS and r.get("planned_busy") is not None
-           and r.get("busy_mhz") is not None and r.get("core_occ_lo") is not None]
+    """points: dicts with cell, planned_busy and planned_calls_s (A, B, C), core_occ_lo/hi, busy_mhz and
+    worst_p95_rule4. Rows with C-state residency are held out (they check the calls/s proxy, SPEC §7). Returns M's
+    coefficients.
+
+    The clock term is fitted on the inputs predict feeds it (ruling R20): the occupancy submodel's predicted active
+    cores and the planned calls/s, never the rung's measured calls/s."""
+    abc = [r for r in points if r["cell"] in CLOCK_CELLS and not has_residency(r)
+           and r.get("planned_busy") is not None and r.get("busy_mhz") is not None
+           and r.get("core_occ_lo") is not None]
     A = [[r["planned_busy"], r["planned_calls_s"]] for r in abc]
     act = [occ(r) * CORES for r in abc]
     a, b = solve(A, act)
-    Ac = [[1.0, occ(r) * CORES, r["calls_per_s"]] for r in abc]
+    Ac = [[1.0, min(float(CORES), a * r["planned_busy"] + b * r["planned_calls_s"]), r["planned_calls_s"]]
+          for r in abc]
     mhz = [r["busy_mhz"] for r in abc]
     f1, mc, md = solve(Ac, mhz)
-    sh = [r for r in points if r["cell"] in SHARING_CELLS and r.get("worst_p95_rule4") is not None
-          and r.get("core_occ_lo") is not None]
+    sh = [r for r in points if r["cell"] in SHARING_CELLS and not has_residency(r)
+          and r.get("worst_p95_rule4") is not None and r.get("core_occ_lo") is not None]
     g0, s, knee, sse = hinge([occ(r) for r in sh], [r["worst_p95_rule4"] - 1.0 for r in sh])
     return {"spec": "experiments/e26-clock-cells/SPEC.md §7", "form": FORM, "cores": CORES,
             "occupancy": {"a": a, "b": b, "rows": len(abc), "rmse_cores": _rmse(A, act, [a, b])},
-            "clock": {"f1": f1, "c": -mc, "d": -md, "rows": len(abc), "rmse_mhz": _rmse(Ac, mhz, [f1, mc, md])},
-            "sharing": {"g0": g0, "s": s, "knee": knee, "rows": len(sh), "rmse": math.sqrt(sse / len(sh))}}
+            "clock": {"f1": f1, "c": -mc, "d": -md, "rows": len(abc), "rmse_mhz": _rmse(Ac, mhz, [f1, mc, md]),
+                      "inputs": "predicted active cores, planned calls/s"},
+            "sharing": {"g0": g0, "s": s, "knee": knee, "rows": len(sh), "rmse": math.sqrt(sse / len(sh))},
+            "held_out": "rows with C-state residency (ts_*): the proxy check"}
 
 
 def in_sample(params, rows):
@@ -167,25 +185,28 @@ def in_sample(params, rows):
         host = {"cores": CORES, "pin_mhz": 2700 if r["cell"] == "Ap" else None}
         st = P.state(params, r["n"], rate, host)
         out.append({"cell": r["cell"], "arm": r["arm"], "n": r["n"], "seed": r["seed"], "counted": r["counted"],
-                    "active_pred": st["active"], "active_meas": occ(r) * CORES,
+                    "held_out": has_residency(r), "active_pred": st["active"], "active_meas": occ(r) * CORES,
                     "mhz_pred": st["mhz"], "mhz_meas": r["busy_mhz"], "p95_pred": st["p95"],
                     "p95_meas": r["worst_p95_rule4"], "planned_how": r.get("planned_how")})
     return out
 
 
 def cstate_check(params, rows):
-    """The 7 rows with turbostat residency: the clock fit's residual on measured inputs beside C1/C1E/C6 shares.
-    A check of the calls/s proxy, not fitted."""
-    c = params["clock"]
+    """The rows with turbostat residency, held out of the fit: the clock term's prediction from planned inputs (as
+    predict computes it) beside the measured clock and the C1/C1E/C6 shares. A check of the calls/s proxy."""
+    import predict as P  # noqa: E402
     out = []
     for r in rows:
-        c6 = _num(r.get("ts_c6_pct"))
-        if c6 is None or r["cell"] not in CLOCK_CELLS:
+        if not has_residency(r) or r["cell"] not in CLOCK_CELLS or r.get("planned_busy") is None:
             continue
-        pred = c["f1"] - c["c"] * occ(r) * CORES - c["d"] * r["calls_per_s"]
-        out.append({"cell": r["cell"], "arm": r["arm"], "n": r["n"], "dir": r["dir"], "calls_per_s": r["calls_per_s"],
-                    "mhz_meas": r["busy_mhz"], "mhz_fit": pred, "residual_mhz": r["busy_mhz"] - pred,
-                    "c1_pct": _num(r.get("ts_c1_pct")), "c1e_pct": _num(r.get("ts_c1e_pct")), "c6_pct": c6})
+        rate = {"busy": r["planned_busy"] / r["n"], "calls_s": r["planned_calls_s"] / r["n"]}
+        st = P.state(params, r["n"], rate, {"cores": CORES, "pin_mhz": None})
+        out.append({"cell": r["cell"], "arm": r["arm"], "n": r["n"], "dir": r["dir"], "occ_meas": occ(r),
+                    "calls_per_s": r["calls_per_s"], "planned_calls_s": r["planned_calls_s"],
+                    "mhz_meas": r["busy_mhz"], "mhz_pred": st["mhz"], "residual_mhz": r["busy_mhz"] - st["mhz"],
+                    "p95_meas": r["worst_p95_rule4"], "p95_pred": st["p95"],
+                    "c1_pct": _num(r.get("ts_c1_pct")), "c1e_pct": _num(r.get("ts_c1e_pct")),
+                    "c6_pct": _num(r.get("ts_c6_pct"))})
     return out
 
 

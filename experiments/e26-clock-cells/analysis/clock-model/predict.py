@@ -10,7 +10,7 @@ calls/s at the point:
     p95(N)    = f(1) / f(N) x (1 + g0 + s x max(0, active(N) / cores - knee))
 N* is found by bisection between the ladder's ends. With no crossing inside them it is censored (">=top" or
 "<bottom"), never extrapolated. For a host with mem_total_mib, N_mem = (MemTotal - reserve - floor - standby) /
-memory per session (E24 SPEC §10.2, with E24's measured memory per session, MEM_PER_SESSION below). The range is
+memory per session (sbx: no standby term, its measured figure already includes the standbys) (E24 SPEC §10.2, with E24's measured memory per session, MEM_PER_SESSION below). The range is
 the rung at or below min(N*, N_mem) and the next; the label is memory_host when N_mem comes first, else cpu when the
 predicted core occupancy at the first failing rung is at least 0.80 (E24's cpu label), else none; None when no rung
 on the ladder is predicted to fail.
@@ -29,6 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import planned as PL  # noqa: E402
 
+rung_range = PL._resource().rung_range  # analysis/density-model/resource.py's: [rung <= n, next], below flag
+
 LIMIT = 1.25  # E26 SPEC §4.1, the tail limit
 CPU_LABEL_OCC = 0.80  # E24 analysis/label.py CORE_OCC_MIN
 OUT = os.path.join(HERE, "predictions-M.json")
@@ -46,6 +48,7 @@ MEM_ROWS = {
     "lowduty": {"e24-resident": [106, 106], "e24-sbx": [19.8, 19.4, 20.5, 21.1], "e24-lease": [38.7, 41.1]},
 }
 MEM_PER_SESSION = {p: {a: statistics.median(v) for a, v in arms.items()} for p, arms in MEM_ROWS.items()}
+STANDBY_INCLUDED = {"e24-sbx"}  # its per-session figure is the summed VM memory, standbys in it: not subtracted again
 BASE_POINT = {"default": "default", "pin2700": "default", "lowduty": "lowduty", "lowduty-pin2700": "lowduty"}
 
 # E26 SPEC §6's warm-ups, when the host gives none: 1200 s at the default points (A, H, X1), 3600 s at the low- and
@@ -119,16 +122,10 @@ def n_mem(point, arm, host, mem_per_session=None, rp=None):
     if m is None or host.get("mem_total_mib") is None:
         return None
     rp = rp or _resource_params()
-    free = host["mem_total_mib"] - rp["reserve_mib"] - rp["floor_mib"] - rp["standby_depth"] * rp["standby_mib"]
+    free = host["mem_total_mib"] - rp["reserve_mib"] - rp["floor_mib"]
+    if arm not in STANDBY_INCLUDED:
+        free -= rp["standby_depth"] * rp["standby_mib"]
     return free / m
-
-
-def _rung_range(n, ladder):
-    """[the largest rung <= n, the next] (the top alone at the top), and whether n is below the first rung."""
-    if n < ladder[0]:
-        return [ladder[0], ladder[1] if len(ladder) > 1 else ladder[0]], True
-    i = max(j for j, r in enumerate(ladder) if r <= n)
-    return [ladder[i], ladder[min(i + 1, len(ladder) - 1)]], False
 
 
 def predict(params, point, arm, ladder, host, *, planned=None, mem_per_session=None):
@@ -162,7 +159,7 @@ def predict(params, point, arm, ladder, host, *, planned=None, mem_per_session=N
     memory_first = nm is not None and tail is not None and nm < tail and nm <= top
     below = False
     if memory_first:
-        rng, below = _rung_range(nm, ladder)
+        rng, below = rung_range(nm, ladder)
         n_max, label = nm, "memory_host"
     elif censored and censored.startswith(">="):
         rng, n_max, label = [top, top], None, None
@@ -170,7 +167,7 @@ def predict(params, point, arm, ladder, host, *, planned=None, mem_per_session=N
         if censored:
             rng, below, n_max = [lo, ladder[1] if len(ladder) > 1 else lo], True, None
         else:
-            rng, below = _rung_range(n_star, ladder)
+            rng, below = rung_range(n_star, ladder)
             n_max = n_star
         first_fail = rng[1] if not below else rng[0]
         label = "cpu" if state(params, first_fail, rate, host)["occ"] >= CPU_LABEL_OCC else "none"

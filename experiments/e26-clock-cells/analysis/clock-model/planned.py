@@ -155,10 +155,17 @@ def recorded(warmup_json=WARMUP_JSON, predictions=E24_PREDICTIONS, resource_para
 
 def _resource():
     """analysis/density-model/resource.py, loaded by path (its name is also a stdlib module)."""
-    sys.path.insert(0, DMODEL)
-    spec = importlib.util.spec_from_file_location("density_resource", os.path.join(DMODEL, "resource.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    if "density_resource" in sys.modules:
+        return sys.modules["density_resource"]
+    saved = list(sys.path)  # its siblings (inputs, plans, population) import by name; density-model also has a
+    sys.path.insert(0, DMODEL)  # fit.py and predict.py, so the path is restored after loading
+    try:
+        spec = importlib.util.spec_from_file_location("density_resource", os.path.join(DMODEL, "resource.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved
+    sys.modules["density_resource"] = mod
     return mod
 
 
@@ -168,7 +175,7 @@ def replica(corpus, warmups, seeds, n_probe=256, library=None):
     params = R.load_params(R.PARAMS)
     plan = None
     if library is not None:
-        import plans  # noqa: E402  (analysis/density-model, on sys.path after _resource)
+        plans = sys.modules["plans"]  # analysis/density-model's, loaded with resource.py
         plan_fn = plans.Plans(os.path.join(DMODEL, "out", "plan-cache")).get
     out = {"n_probe": n_probe, "warmups": {}}
     for w in warmups:
