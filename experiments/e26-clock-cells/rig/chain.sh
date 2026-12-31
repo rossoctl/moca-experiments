@@ -10,13 +10,14 @@
 # runs cap.sh apply or undo):
 #   bringup   full    the checks of SPEC §8 step 1, each a step: E24's binaries against E24's bring-up record
 #                     ($E24_OUT/binaries.sha256, chainlib.py sha-check); the kernel hold (apt-mark showhold lists a
-#                     linux- package); the volume (df -P of /srv/e15); setup.sh (E26=1: the netns, the host arm's
-#                     pieces); the host wrapper's live tests (tests/host.test.sh as root, its live kill check run, not
-#                     skipped); the X1 dry run (SMT off, pin, every online policy pinned, then unpin, SMT on and every
-#                     cpufreq policy back at its snapshot, as X1's restore); c1e.sh status; the cpuidle disable effect
-#                     on the idle host (cstates.sh deep and shallow, each a 60 s cstate.sh window and the manipulation
-#                     check, then base); the midduty extraction (extract/midduty.sh, once); which burner the anchor
-#                     will use (stress-ng or the taskset loops, ruling R5). Last, $OUT/binaries.sha256 (E24's three
+#                     linux- package); the volume (df -P of /srv/e15); the midduty extraction (extract/midduty.sh,
+#                     once, before setup.sh, whose step 8d records the corpus); setup.sh (E26=1: the netns, the host
+#                     arm's pieces); the overlay module's index parameter (recorded); the host wrapper's live tests
+#                     (tests/host.test.sh as root, its live kill check run, not skipped); the X1 dry run (SMT off, pin,
+#                     every online policy pinned, then unpin, SMT on and every cpufreq policy back at its snapshot, as
+#                     X1's restore); c1e.sh status; the cpuidle disable effect on the idle host (cstates.sh deep and
+#                     shallow, each a 60 s cstate.sh window and the manipulation check, then base); which burner the
+#                     anchor will use (stress-ng or the taskset loops, ruling R5). Last, $OUT/binaries.sha256 (E24's three
 #                     -e24 binaries and e26-worker): every later stage refuses without it or when a binary changed.
 #   TA        full    T's A rungs (SPEC §6.5): one N = 1 check rung per arm, then per arm T's ladder 160 192 256 320 at
 #                     point default, seeds 7 8 9, warm-up 1200 s (verdict.py: 320 only when 256 does not read fail)
@@ -64,7 +65,9 @@
 #
 # Guards, before anything runs: a HALT left (exit 2); hostcheck.sh shipped, every stage's first step (exit 2: a host
 # left pinned, with SMT off, a cpuidle state disabled or a switch record); host shape: the full stages need MemTotal >
-# 300 GiB, the capped ones `cap.sh verify` (exit 2); $OUT/binaries.sha256, every stage after bringup (exit 2); seals
+# 300 GiB, the capped ones `cap.sh verify` (exit 2); $OUT/binaries.sha256, every stage after bringup (exit 2); the
+# cpufreq policies against bring-up's snapshot ($OUT/bringup-policies.shipped), every stage after bringup, after the
+# other guards and before any switch (exit 2: a lowered max or a raised min hostcheck.sh cannot see); seals
 # (exit 6, nothing run): TA, H and X1 need predictions.json's m_sealed and full_sealed, TC, X2 and D m_sealed and
 # capped_sealed, Cp, anchor and Cp-smoke m_sealed; H, D and Cp check h_sealed, d_sealed and cprime_sealed after their
 # calibrations, before their first measured rung (ruling R28: their hand-written predictions are written from those
@@ -274,8 +277,9 @@ BURN=()
 SNAP=$OUT/$STAGE-policies.shipped
 SNAP_TAKEN=0
 SWLOG=$OUT/$STAGE-switches.log
-# BRINGUP_SNAP: the shipped policies as bring-up found them, the reference every pinned stage starts from (a drift
-# hostcheck.sh cannot see, such as a changed max with min != max, must not become a stage's baseline).
+# BRINGUP_SNAP: the shipped policies as bring-up found them, the reference every stage starts from (a drift
+# hostcheck.sh cannot see, such as a lowered max, or a raised min with min != max, must not pass into a stage; review
+# 5106278065). Every stage after bringup takes its snapshot once, after the guards and before any switch.
 BRINGUP_SNAP=$OUT/bringup-policies.shipped
 # snapshot: this stage's snapshot of every cpufreq policy's scaling_min_freq/scaling_max_freq (the restore's
 # reference), checked against bring-up's: a difference, or no bring-up snapshot, refuses the stage (exit 2) before
@@ -317,14 +321,20 @@ pin_on() {
   need_pin -
   say "- PIN $PIN_KHZ kHz"
 }
+# The restores (unpin, smt_on, cst_base) clear their flag only once their helper has succeeded (review 5106278061): a
+# helper cut short (the process group's TERM while it runs) leaves the flag set, so on_exit runs it again. Each helper
+# is idempotent from its record file.
 unpin() {
   [ "$PINNED" = 1 ] || return 0
-  PINNED=0
-  [ -f "$PIN_STATE" ] || return 0 # a pin that failed before its record changed nothing
+  [ -f "$PIN_STATE" ] || { # a pin that failed before its record changed nothing
+    PINNED=0
+    return 0
+  }
   $TURBO unpin >>"$SWLOG" 2>&1 || {
     say "- PIN turbo.sh unpin FAILED ($SWLOG): restore by hand"
     return 1
   }
+  PINNED=0
   say "- UNPIN"
 }
 smt_off() {
@@ -334,12 +344,15 @@ smt_off() {
 }
 smt_on() {
   [ "$SMT_OFF" = 1 ] || return 0
-  SMT_OFF=0
-  [ -f "$SMT_STATE" ] || return 0
+  [ -f "$SMT_STATE" ] || {
+    SMT_OFF=0
+    return 0
+  }
   $SMT on >>"$SWLOG" 2>&1 || {
     say "- SMT smt.sh on FAILED ($SWLOG): restore by hand"
     return 1
   }
+  SMT_OFF=0
   say "- SMT on"
 }
 cst_set() {
@@ -349,12 +362,15 @@ cst_set() {
 }
 cst_base() {
   [ "$CST_SET" = 1 ] || return 0
-  CST_SET=0
-  [ -f "$CST_STATE" ] || return 0
+  [ -f "$CST_STATE" ] || {
+    CST_SET=0
+    return 0
+  }
   $CSTATES base >>"$SWLOG" 2>&1 || {
     say "- CSTATES cstates.sh base FAILED ($SWLOG): restore by hand"
     return 1
   }
+  CST_SET=0
   say "- CSTATES base"
 }
 burn_stop() {
@@ -737,6 +753,17 @@ cpuidle_dry() {
   done
 }
 # shellcheck disable=SC2329
+# overlay_index: the overlay module's index parameter, recorded (review 5106278067). The host arm mounts one overlay
+# per key host-wide, so no two mounts share an upper whatever it is; the record says which the rig ran with.
+overlay_index() {
+  local f=$SYS/module/overlay/parameters/index
+  if [ -r "$f" ]; then
+    echo "overlay index=$(cat "$f") ($f)"
+  else
+    echo "overlay index: no $f (the overlay module not loaded)"
+  fi
+}
+# shellcheck disable=SC2329
 midduty() {
   if [ -f "$ROOT/corpora/midduty/band.json" ]; then
     echo "midduty: already extracted"
@@ -760,6 +787,10 @@ burner_kind() {
 burner_record() { burner_kind | tee "$OUT/anchor-burner.txt"; }
 
 # --- the stages ----------------------------------------------------------------------------------------------------
+# Every stage after bringup compares the cpufreq policies with bring-up's snapshot first, after the guards and before
+# any switch (review 5106278065): read-only, it refuses (exit 2) a host that drifted. Bring-up takes its own snapshot
+# after setup.sh and the live tests, below.
+[ "$STAGE" = bringup ] || snapshot
 rc=0
 case "$STAGE" in
 bringup)
@@ -768,13 +799,15 @@ bringup)
   step "E24's binaries (E24's bring-up record)" e24-sha $CL sha-check "$E24OUT/binaries.sha256" || bringup_failed e24-sha
   step "kernel hold" khold kernel_hold || bringup_failed khold
   step volume volume $DF "$ROOT" || bringup_failed volume
+  # before setup.sh, so its step 8d records the corpus D runs on (state/artifacts corpus-midduty; review 5106278087)
+  step "midduty extraction" midduty midduty || bringup_failed midduty
   step "setup.sh (E26=1)" setup $SETUP || bringup_failed setup
+  step "overlay index" ovlindex overlay_index || bringup_failed ovlindex
   step "host wrapper live tests" host-live host_live || bringup_failed host-live
   snapshot
   step "X1 dry run" x1dry x1_dry || bringup_failed x1dry
   step "c1e.sh status" c1e $C1E status || bringup_failed c1e
   step "cpuidle disable on the idle host" cpuidle cpuidle_dry || bringup_failed cpuidle
-  step "midduty extraction" midduty midduty || bringup_failed midduty
   step "anchor burner" burner burner_record || bringup_failed burner
   step binaries.sha256 sha256 $CL sha-write "$OUT/binaries.sha256" "${BINS[@]}" || bringup_failed sha256
   ;;
@@ -792,7 +825,6 @@ H)
 X1)
   base_khz
   CLOCK_ON=1
-  snapshot
   if ! is_done e24-resident-x1off; then
     smt_off # SPEC §6.3: SMT off, then pin
     pin_on
@@ -866,7 +898,6 @@ D)
 Cp-smoke | Cp)
   base_khz
   CLOCK_ON=1
-  snapshot
   pin_on
   for arm in "${ARMS[@]}"; do calibrate lowduty-pin2700 "$arm" pinned; done
   if [ "$STAGE" = Cp-smoke ]; then

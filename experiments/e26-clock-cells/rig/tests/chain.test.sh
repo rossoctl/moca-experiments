@@ -88,6 +88,13 @@ host_state() {
 cat >"$T/turbo" <<'S'
 #!/usr/bin/env bash
 echo "turbo $*" >>"$STUB_CALLS"
+# TERM_IN="WORDS": the first call whose arguments are WORDS is cut short by the process group's TERM (the chain
+# signalled, this helper killed before it changes anything: exit 143); the chain's EXIT trap must run it again
+if [ -n "${TERM_IN:-}" ] && [ "$*" = "$TERM_IN" ] && [ ! -e "$TERM_IN_DONE" ]; then
+  : >"$TERM_IN_DONE"
+  kill -TERM "$PPID"
+  exit 143
+fi
 # TERM_ON_UNPIN=1: a second TERM reaches the chain while its restore unpins
 [ "$1 ${TERM_ON_UNPIN:-}" != "unpin 1" ] || kill -TERM "$PPID"
 bash "$REAL_TURBO" "$@"
@@ -99,6 +106,12 @@ S
 cat >"$T/smt" <<'S'
 #!/usr/bin/env bash
 echo "smt $*" >>"$STUB_CALLS"
+# TERM_IN: as the turbo stub's
+if [ -n "${TERM_IN:-}" ] && [ "$*" = "$TERM_IN" ] && [ ! -e "$TERM_IN_DONE" ]; then
+  : >"$TERM_IN_DONE"
+  kill -TERM "$PPID"
+  exit 143
+fi
 bash "$REAL_SMT" "$@" || exit $?
 # the kernel's part (switch.test.sh's kernel_smt)
 c=$E24_SYS/devices/system/cpu
@@ -123,6 +136,12 @@ S
 cat >"$T/cstates" <<'S'
 #!/usr/bin/env bash
 echo "cstates $*" >>"$STUB_CALLS"
+# TERM_IN: as the turbo stub's
+if [ -n "${TERM_IN:-}" ] && [ "$*" = "$TERM_IN" ] && [ ! -e "$TERM_IN_DONE" ]; then
+  : >"$TERM_IN_DONE"
+  kill -TERM "$PPID"
+  exit 143
+fi
 exec bash "$REAL_CSTATES" "$@"
 S
 # rung: one rung dir as rung.sh leaves it, for the chain, judge, infolib.py clock and verdict.py: params.json (seed,
@@ -335,6 +354,9 @@ done
 echo 'echo "linux-image-6.8.0-155-generic"' >>"$T/apt-mark"
 echo 'echo "  ok: host wrapper: a killed process group leaves no child (live)"' >>"$T/hostlive"
 echo '{"band": [0.03, 0.05], "sessions": 412}' >"$T/root/corpora/midduty/band.json"
+# the midduty stub extracts: it writes band.json, as midduty.sh does
+# shellcheck disable=SC2016 # the stub's body, expanded when it runs
+echo 'mkdir -p "$E26_ROOT/corpora/midduty" && echo "{\"band\": [0.03, 0.05], \"sessions\": 412}" >"$E26_ROOT/corpora/midduty/band.json"' >>"$T/midduty"
 echo 'exit 1' >>"$T/mdelta"
 # shellcheck disable=SC2016 # the stub's body, expanded when it runs
 printf '#!/usr/bin/env bash\necho "sudo $*" >>"$STUB_CALLS"\nexit 1\n' >"$T/path/sudo"
@@ -371,7 +393,7 @@ J
 pred true true true true
 
 run() {
-  env PATH="$T/path:$PATH" STUB_CALLS="$T/calls" POL_DIR="$POL" REAL_TURBO="$E24R/turbo.sh" REAL_SMT="$RIG/smt.sh" \
+  env PATH="$T/path:$PATH" STUB_CALLS="$T/calls" TERM_IN_DONE="$T/term-in.done" POL_DIR="$POL" REAL_TURBO="$E24R/turbo.sh" REAL_SMT="$RIG/smt.sh" \
     REAL_CSTATES="$RIG/cstates.sh" VERDICT_DIR="$RIG/../analysis" RSCEN="$T/rscen" ASCEN="$T/ascen" JSCEN="$T/jscen" \
     XSCEN="$T/xscen" DSCEN="$T/dscen" CSCEN="$T/cscen" MSCEN="$T/mscen" PSCEN="$T/pscen" BURN_PIDS="$T/burn.pids" \
     BURN_FIFO="$T/burn.fifo" BURN_UP="$T/burn.up" E24_SYS="$T/sys" E24_PROC="$T/proc" E24_MANIFEST="$T/state/manifest.md" E24_STATE_DIR="$T/state" \
@@ -386,7 +408,7 @@ reset() {
   local f
   for f in calls rscen ascen jscen xscen dscen cscen mscen pscen burn.pids; do : >"$T/$f"; done
   rm -rf "$T/out"/* "$T/runs"/*/*/N[0-9]*-* "$T/runs"/{midduty,anchor,pin2700-smtoff,lowduty-pin2700} "$T/runs/default/e26-host"
-  rm -f "$T/state/manifest.md"
+  rm -f "$T/state/manifest.md" "$T/term-in.done"
   fresh
 }
 # rungs [PATTERN]: the rung calls (matching PATTERN), as "ARM N TAG wu=W km=K;" lines.
@@ -677,13 +699,23 @@ bins_sha
 out=$(UNPIN_BREAK=policy95:3700000 run X1 2>&1)
 check "X1: a policy not back at its snapshot after the restore (policy95's max, which hostcheck.sh cannot see): RESTORE FAILED, exit 1" \
   "$?/$(grep -c 'POLICIES restore MISMATCH.*policy95 800000 3700000' <<<"$out")/$(grep -c 'RESTORE FAILED' "$T/out/HALT")" "1/1/1"
-for s in X1 Cp-smoke Cp; do
+# review 5106278065: every stage after bringup, switches or none (TA, H, anchor, TC, D), compares with bring-up's
+# snapshot before anything runs
+for s in "${STAGES[@]:1}"; do
   reset
   bins_sha
   echo 3700000 >"$POL/policy95/scaling_max_freq"
   out=$(run "$s" 2>&1)
   check "$s refuses a host whose cpufreq policies drifted from bring-up's snapshot (policy95's max; min != max, so hostcheck.sh passes)" \
-    "$?/$(grep -c 'REFUSED: the cpufreq policies differ from bring-up.*policy95 800000 3700000' <<<"$out")/$(calls_of smt turbo baseline rung)" "2/1/"
+    "$?/$(grep -c 'REFUSED: the cpufreq policies differ from bring-up.*policy95 800000 3700000' <<<"$out")/$(calls_of smt turbo cstates c1e baseline classprobe rung)" "2/1/"
+done
+for s in TA D; do
+  reset
+  bins_sha
+  echo 1200000 >"$POL/policy7/scaling_min_freq"
+  out=$(run "$s" 2>&1)
+  check "$s refuses a raised min (policy7 1200000, min != max) against bring-up's snapshot, nothing run" \
+    "$?/$(grep -c 'REFUSED: the cpufreq policies differ from bring-up.*policy7 1200000 3800000' <<<"$out")/$(calls_of smt turbo cstates c1e baseline classprobe rung)" "2/1/"
 done
 reset
 bins_sha
@@ -704,6 +736,20 @@ out=$(TERM_ON_UNPIN=1 run X1 2>&1)
 check "X1: a second TERM during the restore's unpin does not cut it short (SMT on still runs; no RESTORE FAILED)" \
   "$?/$(calls_of smt turbo)/$(host_state)/$(grep -c 'RESTORE FAILED' "$T/out/HALT" 2>/dev/null || echo 0)" \
   "1/smt off;turbo pin 2700000;turbo unpin;smt on;/on/0/0/0/0"
+# review 5106278061: a TERM while a restore helper runs cuts it short; its flag is still set, so the EXIT trap runs it
+# again and the host ends as shipped
+reset
+bins_sha
+out=$(TERM_IN=unpin run X1 2>&1)
+check "X1: a TERM during the unpin between the settings (cut short): the trap unpins again, then SMT on; the host shipped" \
+  "$?/$(calls_of smt turbo)/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)/$(grep -c 'RESTORE FAILED' "$T/out/HALT" 2>/dev/null || echo 0)" \
+  "1/smt off;turbo pin 2700000;turbo unpin;turbo unpin;smt on;/on/0/0/0/shipped/0"
+reset
+bins_sha
+out=$(TERM_IN=on run X1 2>&1)
+check "X1: a TERM during SMT on between the settings (cut short): the trap turns SMT on again; the host shipped" \
+  "$?/$(calls_of smt turbo)/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)/$(grep -c 'RESTORE FAILED' "$T/out/HALT" 2>/dev/null || echo 0)" \
+  "1/smt off;turbo pin 2700000;turbo unpin;smt on;smt on;/on/0/0/0/shipped/0"
 reset
 bins_sha
 out=$(CAL_AM=1.0 run X1 2>&1)
@@ -776,6 +822,12 @@ check "X2: c1e.sh status at the start and before every rung" "$(grep -c '^c1e st
 check "X2: the manipulation check after each deep and shallow rung" "$(grep -c 'manipulation deep pass\|manipulation shallow pass' <<<"$out")" "8"
 reset
 bins_sha
+out=$(TERM_IN=base run X2 e24-sbx 2>&1)
+check "X2: a TERM during cstates.sh base after deep (cut short): the trap runs base again; every state enabled, no record (review 5106278061)" \
+  "$?/$(calls_of cstates)/$(host_state)/$(grep -c 'RESTORE FAILED' "$T/out/HALT" 2>/dev/null || echo 0)" \
+  "1/cstates deep;cstates base;cstates base;/on/0/0/0/0"
+reset
+bins_sha
 out=$(C1E_ON=1 run X2 2>&1)
 check "X2 refuses when c1e.sh shows C1E auto-promotion on for a package (ruling R23): exit 2, HALT, nothing switched or run" \
   "$?/$(grep -c 'REFUSED: C1E auto-promotion is on' <<<"$out")/$(grep -c 'C1E auto-promotion on (package 1 cpu 48' "$T/out/HALT")/$(calls_of cstates classprobe rung)" "2/1/1/"
@@ -844,13 +896,18 @@ fi
 if want bringup; then
 echo "bring-up"
 reset
+rm -f "$T/root/corpora/midduty/band.json" # not extracted yet: bring-up runs midduty.sh
+mkdir -p "$T/sys/module/overlay/parameters"
+echo Y >"$T/sys/module/overlay/parameters/index"
 out=$(run bringup 2>&1)
 check "bringup: exit 0, the host shipped after it" "$?/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)" "0/on/0/0/0/shipped"
-check "bringup: the checks in order (setup, live tests, X1 dry run, c1e, cpuidle deep and shallow, midduty)" \
-  "$(calls_of apt-mark df setup hostlive smt turbo pincheck c1e cstates cstate midduty)" \
-  "apt-mark showhold;df $T/root;setup ;hostlive ;smt off;turbo pin 2700000;pincheck 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
+check "bringup: the checks in order (midduty before setup, so setup.sh 8d records its corpus; live tests, X1 dry run, c1e, cpuidle deep and shallow)" \
+  "$(calls_of apt-mark df midduty setup hostlive smt turbo pincheck c1e cstates cstate)" \
+  "apt-mark showhold;df $T/root;midduty ;setup ;hostlive ;smt off;turbo pin 2700000;pincheck 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
 check "bringup: rung.sh's own pin check (lib.sh e15_pin_bad) passes on the SMT-off pinned host (48 online), and the snapshot is written" \
   "$(grep -c "rung.sh's pin check: pinned (SMT off)" "$T/out/bringup-x1dry.log")/$(wc -l <"$T/out/bringup-policies.shipped" | tr -d ' ')" "1/96"
+check "bringup records the overlay module's index parameter (review 5106278067)" \
+  "$(grep -c "^overlay index=Y ($T/sys/module/overlay/parameters/index)\$" "$T/out/bringup-ovlindex.log")" "1"
 check "bringup writes binaries.sha256 last (four binaries) and records the anchor's burner" \
   "$(wc -l <"$T/out/binaries.sha256" | tr -d ' ')/$(cat "$T/out/anchor-burner.txt")" "4/taskset"
 reset
