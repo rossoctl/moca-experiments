@@ -230,6 +230,23 @@ def test_anchor_rejudge_is_information(tmp_path, meas):
     assert heads.index(R.ANCHOR_TITLE) > heads.index(R.SCORE_TITLE)
 
 
+def test_unread_rung_gives_no_n_star(tmp_path):
+    """Review 5106278081: a rung run but unread (a long call without trace) reaches cluster.n_star_interval, so N*
+    is all None, not interpolated across the gap from the rungs either side."""
+    import shutil
+    runs = tmp_path / "runs"
+    shutil.copytree(RUNS, runs)
+    got = R.measure(str(runs), base_khz=2400000)["ladders"]["TA"]["e24-resident"]
+    assert got["n_star"]["n"] is not None  # the fixture's N* crosses between 256 and 320
+    for d in ("N192-ta-s7", "N192-ta-s8", "N192-ta-s9"):
+        p = runs / "default" / "e24-resident" / d / "calls.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        p.write_text("".join(json.dumps({k: v for k, v in c.items() if k != "trace"}) + "\n" for c in rows))
+    got = R.measure(str(runs), base_khz=2400000)["ladders"]["TA"]["e24-resident"]
+    assert got["readings"][192]["reading"] == "unread"
+    assert got["n_star"] == {"n": None, "lo": None, "hi": None, "censored": None}
+
+
 def test_label_computed_when_no_failing_seed_carries_one(tmp_path):
     """Ruling R27: C′'s resident 1280 reads fail on the session-cluster reading, but its E24 verdict holds (no seed
     label): the label is E24's label.label on the rung's own seeds (MemAvailable 2 GiB: memory_host)."""

@@ -318,10 +318,12 @@ def measure(runs, base_khz=BASE_KHZ):
             if not rd:
                 continue
             readings = {n: rung_summary(runs, n, r, base_khz) for n, r in sorted(rd.items())}
-            read = {n: V.rung_inputs(r["dirs"])[:2] for n, r in rd.items() if r.get("cluster")}
-            inputs[(key, arm)] = read
+            run = {n: V.rung_inputs(r["dirs"])[:2] for n, r in rd.items()}
+            inputs[(key, arm)] = {n: x for n, x in run.items() if rd[n].get("cluster")}
             rng = V.ladder_range({n: r["reading"] for n, r in rd.items()})
-            ns = cluster.n_star_interval(read)
+            # review 5106278081: every run rung, unread ones included, so an unread rung gives N* all None (cluster's
+            # n_star_interval) instead of an interpolation across the gap
+            ns = cluster.n_star_interval(run)
             lab = readings[rng["labelled"]]["label"] if rng["labelled"] is not None else None
             meas["ladders"].setdefault(key, {})[arm] = {"readings": readings, "range": rng, "n_star": ns,
                                                         "label": lab, "capacity": capacity(readings, rng, ns)}
