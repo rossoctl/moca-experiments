@@ -24,8 +24,9 @@ gets seeds 2 and 3 before the climb goes on; at the first fail, or at the ladder
 (the range's bottom) gets seeds 2 and 3, after which the next action is computed again on the new reading. A start
 rung that fails with no hold below it steps down one rung, seed 1 (E24's chainlib.plan, E16's step-down rule), unless
 it is the ladder's first. When the rungs below the first fail all read within noise on 3 seeds and none holds, the
-climb steps down one rung below the start, seed 1, once; if still no rung holds, it stops with the reason (the range's
-lo is None). An unread rung (no long call, a call without trace) halts.
+climb steps down one rung below the start, seed 1. Either way there is at most one step below the start in total: once
+taken, a rung that fails with no hold below it, or no hold below the first fail, stops with the reason built from the
+rungs as read (the range's lo is None). An unread rung (no long call, a call without trace) halts.
 
 Age check (SPEC §6.1, in place of E24's footprint-drift repeat for warm-ups of 3600 s and more): on an e24-resident
 or e24-lease rung (AGE_ARMS, ruling R12: lease VMs persist too) with params.json's warmup_s >= AGE_MIN_WARMUP_S, the
@@ -179,6 +180,12 @@ def _more(n, got, seeds):
     return {"do": "seed" if run else "rung", "n": n, "seed": left[0]}
 
 
+def _rungs_read(readings, ns):
+    """'1024 reads fail on 1 seed, 1280 reads within noise on 3 seeds': each rung of ns (run rungs) as read."""
+    return ", ".join("%d reads %s on %d seed%s" % (n, readings[n]["reading"], len(readings[n]["seeds"]),
+                                                   "" if len(readings[n]["seeds"]) == 1 else "s") for n in ns)
+
+
 def _rerun_action(readings):
     """For the lowest rung that needs one: a halt for an incomplete re-run or a second failed age check, else the age
     check's re-run, else the drift repeat; None when no rung needs any."""
@@ -225,6 +232,8 @@ def next_action(readings, ladder, start, part=None):
     lo = min([ladder.index(n) for n in readings if n in ladder and readings[n].get("seeds")] + [ladder.index(start)])
     if part == "T":
         return _next_t(readings, ladder, lo, seeds)
+    start_i = ladder.index(start)
+    stepped = lo < start_i  # a step below the start has been taken: at most one in total (no second step-down)
     bottom, first_fail = None, None
     for i in range(lo, len(ladder)):
         n = ladder[i]
@@ -238,7 +247,7 @@ def next_action(readings, ladder, start, part=None):
         elif v == HOLD:
             bottom = n
         elif v == FAIL:
-            if bottom is None and i > 0 and i == lo:
+            if bottom is None and i > 0 and i == lo and not stepped:
                 return _more(ladder[i - 1], None, seeds)
             first_fail = i
             break
@@ -247,16 +256,15 @@ def next_action(readings, ladder, start, part=None):
     if bottom is not None and len(readings[bottom]["seeds"]) < MAX_SEEDS:
         return _more(bottom, readings[bottom], seeds)
     if bottom is None and first_fail is not None:
-        # the rungs below the first fail all read within noise on 3 seeds, none holds: one step down below the
-        # start, seed 1, once; then stop (ladder_range's lo None), with the reason
-        noise = "%s read%s within noise on %d seeds" % (
-            " ".join(str(n) for n in ladder[lo:first_fail]), "s" if first_fail - lo == 1 else "", MAX_SEEDS)
-        start_i = ladder.index(start)
-        if lo == start_i and lo > 0:
+        # no rung holds up to the first fail. A start whose rungs read within noise steps down one rung below the
+        # start, seed 1, unless a step below the start has already been taken (a failing start's or this one): at
+        # most one in total. Then stop (ladder_range's lo None), with the reason built from the rungs as read.
+        if not stepped and lo > 0:
             return _more(ladder[lo - 1], None, seeds)
-        return _stop("no rung holds below the first fail %d (%s; %s): the range has no bottom" % (
-            ladder[first_fail], noise, "stepped down once below the start" if lo < start_i
-            else "the start is the ladder's first rung"))
+        run = [n for n in ladder if (readings.get(n) or {}).get("seeds")]
+        return _stop("no rung holds below the first fail %d (%s: %s): the range has no bottom" % (
+            ladder[first_fail], "stepped down once below the start %d" % start if stepped
+            else "the start %d is the ladder's first rung" % start, _rungs_read(readings, run)))
     return _stop("decided")
 
 
@@ -385,6 +393,8 @@ def _counted(n, s, runs, arm, age, drift):
         if rerun and kind != AGE_TAG:
             raise RigError("%s: an age-checked rung's re-run must be -%s" % (rerun, AGE_TAG))
         age[s] = [_age(first)]
+        if rerun and age[s][0]:  # review 5106278076: the first run passed, so the -w2 re-run has no reason to exist
+            raise RigError("%s: a re-run of a run whose age check passed (%s)" % (rerun, first))
         if rerun:
             age[s].append(_age(rerun))
             return rerun if age[s][-1] else None

@@ -133,6 +133,26 @@ def test_noise_then_fail_with_no_hold_steps_down_once():
     assert stop["do"] == "stop" and "no rung holds" in stop["why"] and "first rung" in stop["why"], stop
 
 
+def test_step_down_below_the_start_happens_once_in_total():
+    """The PR's open item: a within-noise start steps down once; a fail at the stepped rung then stops (lo None),
+    never a second step down, and the reason says what was read."""
+    rd = {1280: r("within noise", 1, 2, 3), 1536: r("fail", 1)}
+    assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 1024, "seed": 1}
+    rd[1024] = r("fail", 1)
+    stop = V.next_action(rd, CP, 1280)
+    assert stop["do"] == "stop", stop
+    assert stop["why"] == ("no rung holds below the first fail 1024 (stepped down once below the start 1280: "
+                           "1024 reads fail on 1 seed, 1280 reads within noise on 3 seeds, 1536 reads fail on 1 seed)"
+                           ": the range has no bottom"), stop
+    assert V.ladder_range({n: x["reading"] for n, x in rd.items()})["lo"] is None
+    # a failing start steps down once too, and a fail there stops
+    rd = {1280: r("fail", 1)}
+    assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 1024, "seed": 1}
+    rd[1024] = r("fail", 1)
+    stop = V.next_action(rd, CP, 1280)
+    assert stop["do"] == "stop" and "stepped down once below the start 1280" in stop["why"], stop
+
+
 def test_unread_rung_halts():
     out = V.next_action({768: r("unread", 1)}, CP, 768)
     assert out["do"] == "halt" and out["n"] == 768
@@ -499,6 +519,20 @@ def test_cli_rerun_without_reason_is_rig_error(tmp_path):
     set_json(r2, "params.json", warmup_s=200)
     rc, _, err = run_cli("next", "Cp", "e24-sbx", arm, *CP)
     assert rc == 3 and "needed none" in err
+
+
+def test_cli_age_rerun_of_a_passing_first_run_is_rig_error(tmp_path):
+    """Review 5106278076: a -w2 re-run whose first run passed its age check has no reason to exist: a rig error,
+    never counted in place of the valid first run."""
+    arm = tmp_path / "e24-resident"
+    arm.mkdir()
+    seed_dir(arm, age_dir(arm, "N768", flat_vms(3600), warmup=3600), 1.0, arm="e24-resident")
+    rc, out, _ = run_cli("next", "Cp", "e24-resident", arm, *CP)
+    assert rc == 0 and json.loads(out) == {"do": "rung", "n": 1024, "seed": 1}  # the first run passes and counts
+    seed_dir(arm, age_dir(arm, "N768-w2", flat_vms(7200), warmup=7200), 2.0, arm="e24-resident")  # a stray re-run
+    for cmd in ("next", "range"):
+        rc, _, err = run_cli(cmd, "Cp", "e24-resident", arm, *CP)
+        assert rc == 3 and "age check passed" in err, (cmd, err)
 
 
 def test_guard_error_not_masked_by_incomplete_rerun(tmp_path):
