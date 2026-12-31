@@ -135,11 +135,24 @@ esac
 # only while the clock is pinned there, i.e. inside chain.sh Ap's turbo.sh pin. Every cpufreq policy under E15_SYS
 # (default /sys) must have scaling_min_freq = scaling_max_freq = E15_P_PIN_KHZ, else refused (exit 2) before any host
 # change. Never read at any other point.
+# E26 (E26=1; experiments/e26-clock-cells/SPEC.md §6.3, part X1 with SMT off): a policy whose CPUs are all offline is
+# inactive (the kernel answers EBUSY for its files) and is skipped, as E24's turbo.sh pin skips it (its offline():
+# affected_cpus unreadable, or every CPU it names reading online 0; no affected_cpus file counts as online). With E26
+# unset every policy is read, as before.
 if [ -n "${E15_P_PIN_KHZ:-}" ]; then
   pin_bad=""
   pin_n=0
   for pol in "${E15_SYS:-/sys}"/devices/system/cpu/cpufreq/policy*; do
     [ -d "$pol" ] || continue
+    if [ "${E26:-}" = 1 ] && [ -e "$pol/affected_cpus" ]; then
+      pol_off=1
+      if pol_cpus=$(cat "$pol/affected_cpus" 2>/dev/null); then
+        for c in $pol_cpus; do
+          [ "$(cat "${E15_SYS:-/sys}/devices/system/cpu/cpu$c/online" 2>/dev/null || echo 1)" = 0 ] || pol_off=0
+        done
+      fi
+      [ "$pol_off" = 0 ] || continue
+    fi
     pin_n=$((pin_n + 1))
     pmin=$(cat "$pol/scaling_min_freq" 2>/dev/null || echo unreadable)
     pmax=$(cat "$pol/scaling_max_freq" 2>/dev/null || echo unreadable)

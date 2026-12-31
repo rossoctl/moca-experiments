@@ -94,6 +94,11 @@
 # experiments/e26-clock-cells/extract/midduty.sh writes it at bring-up), with the default library and template. Their
 # names (and lowduty-pin2700's library and pin) are in their settings, so their point_sig is their own; pin2700's and
 # lowduty's are unchanged.
+# pin2700-smtoff and anchor (E26: E26=1 and fresh-metal only, else return 1; SPEC §6.3 and the anchor stage of
+# experiments/e26-clock-cells/rig/chain.sh): pin2700's and default's settings under their own names, so X1's SMT-off
+# N = 1 calibration and the all-core anchor's have their own baselines and run directories (baseline.sh rewrites
+# POINT/ARM/N1*): cell A′'s pin2700 and cell A's default calibrations are never touched. pin2700-smtoff is pin2700 with
+# its library and pin; anchor is default's corpus, library and template.
 
 E15_MEM512_SCAN_CLASSES=read,shell_read,search,test,interpreter,lint_check
 E15_MEM512_SCAN_CMD='cat /workspace/data.bin >/dev/null'
@@ -199,9 +204,12 @@ e15_point() {
   # E26's lowduty-pin2700 (E26=1 and fresh-metal only, else return 1; experiments/e26-clock-cells/SPEC.md §6.1) is
   # pin2700 on lowduty's corpus: one case, so the two points share one library and one pin. E26=1 implies E24=1, so
   # its guard is E26's alone.
-  pin2700 | lowduty-pin2700)
+  pin2700 | lowduty-pin2700 | pin2700-smtoff)
     if [ "$1" = pin2700 ]; then
       [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E24:-}" = 1 ] || return 1
+      E15_P_CORPUS=default
+    elif [ "$1" = pin2700-smtoff ]; then
+      [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E26:-}" = 1 ] || return 1
       E15_P_CORPUS=default
     else
       [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E26:-}" = 1 ] || return 1
@@ -216,6 +224,13 @@ e15_point() {
   # (experiments/e26-clock-cells/extract/midduty.sh), the default library and template.
   midduty)
     [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E26:-}" = 1 ] || return 1
+    E15_P_ARMS="e24-resident e24-sbx e24-lease control"
+    E15_P_FALLBACK=0
+    ;;
+  # E26's anchor (E26=1 and fresh-metal only, else return 1): default's corpus, library and template, its own name.
+  anchor)
+    [ "$E15_HOST_PROFILE" = fresh-metal ] && [ "${E26:-}" = 1 ] || return 1
+    E15_P_CORPUS=default
     E15_P_ARMS="e24-resident e24-sbx e24-lease control"
     E15_P_FALLBACK=0
     ;;

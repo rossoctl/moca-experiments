@@ -405,6 +405,18 @@ if [ -f "$RIG/classprobe.sh" ]; then
   check "classprobe.sh: prints per-class planned spans and the total first" "$(grep -c 'planned span' "$TMP/p.err")" "6"
 fi
 
+# classprobe.sh with E15_PROBE_TAG (E26's check rungs): runs N1-<tag>-<class>, corpora in <tag>-corpora; the default
+# probe runs and probe-corpora stay as they were.
+if [ -f "$RIG/classprobe.sh" ]; then
+  : >"$TMP/pcalls"
+  out=$(env E15_ROOT="$TROOT" E15_TEST_ROOT="$TROOT" E15_RUNG="$PRUNG" P_SHORT=none P_CALLS="$TMP/pcalls" PATH="$SPATH" E15_MANIFEST="$TMP/m.md" E15_PROBE_TAG=ta-check bash "$RIG/classprobe.sh" default sbx 2>"$TMP/p.err")
+  check "classprobe.sh E15_PROBE_TAG: tags ta-check-<class>, prints those dirs, own corpora dir; probe-corpora kept" \
+    "$?/$(cut -d' ' -f4 "$TMP/pcalls" | tr '\n' '|')/$(echo "$out" | head -1)/$([ -d "$TROOT/runs/default/sbx/ta-check-corpora" ] && [ -d "$TROOT/runs/default/sbx/probe-corpora" ] && echo both)" \
+    "0/tag=ta-check-build|tag=ta-check-host_infra|tag=ta-check-opaque|tag=ta-check-read|tag=ta-check-test|/$TROOT/runs/default/sbx/N1-ta-check-build/both"
+  env E15_ROOT="$TROOT" E15_TEST_ROOT="$TROOT" E15_RUNG="$PRUNG" P_SHORT=none P_CALLS="$TMP/pcalls" PATH="$SPATH" E15_MANIFEST="$TMP/m.md" E15_PROBE_TAG='Bad/tag' bash "$RIG/classprobe.sh" default sbx >/dev/null 2>"$TMP/p.err"
+  check "classprobe.sh E15_PROBE_TAG: a tag that is not lower-case [a-z0-9-] dies" "$?" "1"
+fi
+
 # rung.sh: K has a floor of 16 workspaces per slot
 if [ -f "$RIG/rung.sh" ]; then
   check "rung.sh K floor: max(16, formula) (aws-prelim, sealed)" "$(grep -c 'print(max(16, (int(math.ceil' "$RIG/rung.sh")" "1"
@@ -5202,6 +5214,28 @@ test_e24_pin2700_point() {
     "pin2700 pin_khz=2700000 True True True"
   check "pin2700 rung: the library is the committed one (sha256 3d2049f5d998...)" \
     "$(e24_sha "$RS/src/e24/library/library-pin2700.json" | cut -c1-12)" "3d2049f5d998"
+  # E26 (X1, SMT off): policy1's only CPU offline, its files unreadable as the kernel's EBUSY; policy0 pinned
+  ptpol 2700000 2700000 800000 3800000
+  mkdir -p "$FS/devices/system/cpu/cpu1"
+  echo 0 >"$FS/devices/system/cpu/cpu1/online"
+  echo 0 >"$pol/policy0/affected_cpus"
+  echo 1 >"$pol/policy1/affected_cpus"
+  chmod 000 "$pol/policy1"/*
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/e26-pin-noop-cap.sh"
+  SRUNG_POINT=$PT e24rung e24-sbx E15_SYS="$FS" E26=1 E26_CAPTURE="$TMP/e26-pin-noop-cap.sh" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"
+  check "pin2700 rung under E26=1: a policy whose CPUs are all offline (SMT off) is skipped; the pinned online one runs" \
+    "$?/$([ -f "$RS/runs/pin2700/e24-sbx/N1/params.json" ] && echo params)" "0/params"
+  rm -rf "$RS/runs/pin2700"
+  SRUNG_POINT=$PT e24rung e24-sbx E15_SYS="$FS" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"
+  check "pin2700 rung with E26 unset: the offline policy is read as before (unreadable: refused)" \
+    "$?/$(grep -c 'got: policy1 unreadable-unreadable$' "$TMP/ship-rung.out")" "2/1"
+  chmod 644 "$pol/policy1"/*
+  echo 2700000 >"$pol/policy0/scaling_max_freq"
+  echo 1 >"$FS/devices/system/cpu/cpu1/online"
+  SRUNG_POINT=$PT e24rung e24-sbx E15_SYS="$FS" E26=1 E26_CAPTURE="$TMP/e26-pin-noop-cap.sh" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"
+  check "pin2700 rung under E26=1: an online unpinned policy is still refused" \
+    "$?/$(grep -c 'got: policy1 800000-3800000$' "$TMP/ship-rung.out")" "2/1"
+  rm -rf "$FS/devices/system/cpu/cpu1" "$pol/policy0/affected_cpus" "$pol/policy1/affected_cpus"
   ptpol 800000 3800000 800000 3800000
   e24rung e24-sbx E15_SYS="$FS" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"
   check "pin2700 rung: the default point never reads the clock (unpinned: its rung runs, exit 0)" \
@@ -5312,6 +5346,29 @@ test_e26_points() {
 }
 test_e26_points
 # <<< E26 Task 3 <<<
+
+# >>> E26 Task 8 >>>
+# --- E26's points pin2700-smtoff (X1's SMT-off calibration) and anchor (the all-core anchor's calibration) ----------
+# pin2700's and default's settings under their own names, E26=1 and fresh-metal only: their N = 1 baselines and run
+# directories are their own, so chain.sh never rewrites cell A′'s or cell A's calibrations.
+test_e26_chain_points() {
+  t26() { t24 "$1" "$2" E26=1 "${@:3}"; }
+  local fields='echo "$E15_P_ARMS|$E15_P_CORPUS|${E15_P_LIBRARY#"$E15_ROOT"/}|${E15_P_TEMPLATE#"$E15_ROOT"/}|$E15_P_FALLBACK|${E15_P_PIN_KHZ-unset}"'
+  check "points: pin2700-smtoff is pin2700's corpus, pinned library and pin under its own name" \
+    "$(t26 fresh-metal "e15_point pin2700-smtoff; $fields; e15_point pin2700; $fields" | tr '\n' ' ')" \
+    "e24-resident e24-sbx e24-lease control|default|src/e24/library/library-pin2700.json|template/workspace.img|0|2700000 e24-resident e24-sbx e24-lease control|default|src/e24/library/library-pin2700.json|template/workspace.img|0|2700000 "
+  check "points: anchor is default's corpus and library, no pin" \
+    "$(t26 fresh-metal "e15_point anchor; $fields")" \
+    "e24-resident e24-sbx e24-lease control|default|src/e15/commands/library.json|template/workspace.img|0|unset"
+  check "points: pin2700-smtoff and anchor sign apart from pin2700 and default, which are unchanged" \
+    "$(t26 fresh-metal 'for p in pin2700-smtoff anchor pin2700 default; do e15_point_sig $p; done' | sort -u | grep -cE '^[0-9a-f]{64}$')/$(t26 fresh-metal 'e15_point_sig default; e15_point_sig pin2700' | tr '\n' ' ')" \
+    "4/$(sed -n 's/^point_sig=//p' "$GOLD/point-default.txt") $(t24 fresh-metal 'e15_point_sig pin2700') "
+  check "points: both refused without E26 (E24=1) and on aws-prelim" \
+    "$(t24 fresh-metal 'for p in pin2700-smtoff anchor; do e15_point $p || printf "unknown "; done')/$(t26 aws-prelim 'for p in pin2700-smtoff anchor; do e15_point $p || printf "unknown "; done')" \
+    "unknown unknown /unknown unknown "
+}
+test_e26_chain_points
+# <<< E26 Task 8 <<<
 
 # >>> E26 Task 4 >>>
 # --- E26's e26-host rung (experiments/e26-clock-cells/SPEC.md §5; PLAN Task 4): E24's rung harness under E26=1 alone.
