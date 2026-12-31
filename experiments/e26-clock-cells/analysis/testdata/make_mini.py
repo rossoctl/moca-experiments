@@ -20,6 +20,7 @@ trace's slowdown and 1 short `read` call (planned 500 ms) with SHORT_ADDED ms ad
 slow + spread x (-1, -1/3, 1/3, 1), so spread sets the session-cluster interval's width. The baseline copy has no added
 latency at N = 1 (slowdown = observed / planned).
 """
+import hashlib
 import json
 import os
 import shutil
@@ -35,6 +36,10 @@ OFFS = (-1.0, -1.0 / 3, 1.0 / 3, 1.0)
 LONG_PLANNED, SHORT_PLANNED, LONG_PER_TRACE = 2000, 500, 5
 LIB_DEFAULT = "/srv/e15/src/e15/commands/library.json"
 LIB_PIN = "/srv/e15/src/e24/library/library-pin2700.json"
+_EXP = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
+LIB_SHA = {p: hashlib.sha256(open(os.path.join(_EXP, rel), "rb").read()).hexdigest() for p, rel in (
+    (LIB_DEFAULT, os.path.join("e15-session-density", "results", "metal", "library.json")),
+    (LIB_PIN, os.path.join("e24-density-model", "library", "library-pin2700.json")))}  # the files the rig replays
 LATENCY_US = {"POLL": 0, "C1": 2, "C1E": 10, "C6": 170}  # each CPU's cpuidle exit latencies: sum 182 us
 
 
@@ -75,7 +80,7 @@ def rung(point, arm, n, tag, seed, slow, spread=0.01, label=None, cpu=20.0, occ=
     d = os.path.join(OUT, "runs", point, arm, dname(n, tag, seed))
     lib = LIB_PIN if "pin2700" in point else LIB_DEFAULT
     jdump({"n": n, "arm": arm, "point": point, "seed": seed, "warmup_s": WARMUP, "window_s": WINDOW, "floor_mb": 1536,
-           "library": lib, "baseline_path": "/srv/e15/runs/%s/%s/N1/baseline.json" % (point, arm)}, d, "params.json")
+           "library": lib, "library_sha256": LIB_SHA[lib], "baseline_path": "/srv/e15/runs/%s/%s/N1/baseline.json" % (point, arm)}, d, "params.json")
     jdump({"global_median_ms": 0.0, "class_medians": {}}, d, "baseline.json")
     jdump({"n": n, "conditions": {"no_failures": True, "no_refusals": True, "pace": True}, "repeat_required": False,
            "distinct_trace_share": 0.9, "replayed_duty": {"median": 0.04}, "refusals_by_reason": {}}, d, "record.json")

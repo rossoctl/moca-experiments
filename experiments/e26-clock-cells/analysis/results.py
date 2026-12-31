@@ -44,7 +44,10 @@ import chain26  # noqa: E402  (the manipulation check's states and limit, as the
 BASE_KHZ = 2400000  # cpu0's base_frequency on the rig (E24's REPORT: aperf/mperf x 2400 MHz)
 E24_A_LADDER = [128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024]  # E24's cell A ladder (untagged dirs)
 ANCHOR_BASELINE = os.path.join("anchor", "e24-resident", "N1", "baseline.json")
-LIB = {"e15": os.path.normpath(os.path.join(HERE, "..", "..", "e15-session-density", "commands", "library.json")),
+# the libraries the rig replays: E24's sync.sh stages E15's results/metal/library.json as the rig's
+# src/e15/commands/library.json (the repo's commands/library.json is a different file), and planned.py uses it too
+LIB = {"e15": os.path.normpath(os.path.join(HERE, "..", "..", "e15-session-density", "results", "metal",
+                                            "library.json")),
        "pin": os.path.normpath(os.path.join(HERE, "..", "..", "e24-density-model", "library", "library-pin2700.json"))}
 ANCHOR_SETS = {"TA": CP.PARTS["TA"], "D": CP.PARTS["D"],
                "E24 A": {"clock": "shipped", "host": "full", "ladder": E24_A_LADDER}}
@@ -77,11 +80,17 @@ def _med(xs):
 
 # --- the measured readings -------------------------------------------------------------------------------------------
 
-def cpu_shares(library):
+def cpu_shares(params):
     """{class: sum cpu_ms / sum run_ms} over the library's invocations: the CPU share of a planned ms (the E24 gap
-    analysis's method, e24-gap/extract.py cpu_share). library: params.json's rig path; the repo's copy is read (the
-    pinned library when the path names pin2700, else E15's)."""
-    path = LIB["pin" if "pin2700" in (library or "") else "e15"]
+    analysis's method, e24-gap/extract.py cpu_share). params: the rung's params.json; the repo's copy of the library
+    it names is read (the pinned library when the path names pin2700, else E15's metal one), and its sha256 must be
+    params.json's library_sha256 (ValueError otherwise: the capacity would be read from another library)."""
+    path = LIB["pin" if "pin2700" in (params.get("library") or "") else "e15"]
+    want = params.get("library_sha256")
+    got = CP.sha256(path)
+    if want != got:
+        raise ValueError("params.json library_sha256 %r is not %s's %s: the work-core-seconds need the library the "
+                         "rung replayed" % (want, os.path.relpath(path, os.path.join(HERE, "..", "..")), got))
     with open(path) as fh:
         lib = json.load(fh)
     out = {}
@@ -146,7 +155,7 @@ def rung_summary(runs, n, rd, base_khz):
         clocks.append(c["mhz"] if c else None)
         perf.append(_perf_window(d))
         params = judge._read_json(os.path.join(d, "params.json"))
-        caps.append(_capacity(seed_calls[seed], params, cpu_shares(params.get("library"))))
+        caps.append(_capacity(seed_calls[seed], params, cpu_shares(params)))
     ok = [c for s in sorted(seed_calls) for c in holds.window_ok_calls(seed_calls[s])]
     by = {}
     for c in ok:

@@ -125,7 +125,7 @@ def test_every_n_max_carries_rule_clock_and_host(tmp_path, meas):
 
 def test_capacity_in_calls_and_cores(tmp_path, meas):
     cap = meas["ladders"]["D"]["e24-resident"]["capacity"]
-    share = R.cpu_shares("/srv/e15/src/e15/commands/library.json")
+    share = R.cpu_shares({"library": "/srv/e15/src/e15/commands/library.json", "library_sha256": METAL_SHA})
     # per seed: 4 traces x (5 long test calls of 2000 ms + 1 short read call of 500 ms) completed in a 100 s window
     calls_s = 24 / 100.0
     work = (20 * 2000 * share["test"] + 4 * 500 * share["read"]) / 1000.0 / 100.0
@@ -140,6 +140,29 @@ def test_capacity_in_calls_and_cores(tmp_path, meas):
     row = [x for x in s.splitlines() if x.startswith("| D | e24-resident |")]
     assert row and ("%.2f" % calls_s) in row[0] and ("%.3f" % work) in row[0], row
     assert "work-core-seconds per second" in s
+
+
+METAL_SHA = "3c8251383a81239366d5e9c4781af747f4c67cb18b75dc93de4db7045cce7b5f"  # E15 results/metal/library.json
+E15_COMMANDS_SHA = "7c2bdc4bfdda9cb8be8ae0865247fb52f802014dca002ad1d546066b2835ed41"  # commands/library.json
+
+
+def test_capacity_reads_the_library_the_rig_replayed():
+    """Final review Important 2: the rig replays E15's results/metal/library.json (E24 sync.sh stages it as
+    commands/library.json), so the work-core-seconds use that file, checked against params.json's library_sha256."""
+    assert R.LIB["e15"].endswith(os.path.join("e15-session-density", "results", "metal", "library.json"))
+    assert TC.C.sha256(R.LIB["e15"]) == METAL_SHA
+    lib = json.load(open(R.LIB["e15"]))
+    run = sum(i.get("run_ms", 0) for i in lib["classes"]["test"])
+    want = min(1.0, sum(i.get("cpu_ms", 0) for i in lib["classes"]["test"]) / run)
+    got = R.cpu_shares({"library": "/srv/e15/src/e15/commands/library.json", "library_sha256": METAL_SHA})
+    assert got["test"] == pytest.approx(want)
+    pin = {"library": "/srv/e15/src/e24/library/library-pin2700.json", "library_sha256": TC.C.sha256(R.LIB["pin"])}
+    assert R.cpu_shares(pin)
+    for bad in ({"library": "/srv/e15/src/e15/commands/library.json", "library_sha256": E15_COMMANDS_SHA},
+                {"library": "/srv/e15/src/e15/commands/library.json"},
+                dict(pin, library_sha256=METAL_SHA)):
+        with pytest.raises(ValueError, match="library_sha256"):
+            R.cpu_shares(bad)
 
 
 def test_p95_ms_per_class_table(tmp_path, meas):
