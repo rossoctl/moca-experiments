@@ -347,12 +347,13 @@ echo "pincheck \$*" >>"\$STUB_CALLS"
 E15_ROOT=$T/e15-rig-test.root E15_TEST_ROOT=$T/e15-rig-test.root bash -c '. "\$1/lib.sh" && e15_pin_bad "\$2"' _ "$E15R" "\$1"
 S
 chmod +x "$T/pincheck"
-for c in slice-stop setup mdelta apt-mark df midduty hostlive; do
+for c in slice-stop setup mdelta apt-mark df midduty hostlive nscost; do
   # shellcheck disable=SC2016 # the stub's body, expanded when it runs
   printf '#!/usr/bin/env bash\necho "%s $*" >>"$STUB_CALLS"\n' "$c" >"$T/$c"
 done
 echo 'echo "linux-image-6.8.0-155-generic"' >>"$T/apt-mark"
 echo 'echo "  ok: host wrapper: a killed process group leaves no child (live)"' >>"$T/hostlive"
+echo 'echo "nscost: unshare -m true: 0 overlays 1.20 ms, 500 overlays 9.80 ms (median of 5)"' >>"$T/nscost"
 echo '{"band": [0.03, 0.05], "sessions": 412}' >"$T/root/corpora/midduty/band.json"
 # the midduty stub extracts: it writes band.json, as midduty.sh does
 # shellcheck disable=SC2016 # the stub's body, expanded when it runs
@@ -361,7 +362,7 @@ echo 'exit 1' >>"$T/mdelta"
 # shellcheck disable=SC2016 # the stub's body, expanded when it runs
 printf '#!/usr/bin/env bash\necho "sudo $*" >>"$STUB_CALLS"\nexit 1\n' >"$T/path/sudo"
 chmod +x "$T"/chrt "$T"/stress-ng "$T"/checkp "$T"/turbo "$T"/smt "$T"/cstates "$T"/rung "$T"/judge "$T"/baseline "$T"/classprobe "$T"/cap "$T"/c1e "$T"/cstate \
-  "$T"/taskset "$T"/slice-stop "$T"/setup "$T"/mdelta "$T"/apt-mark "$T"/df "$T"/midduty "$T"/hostlive "$T"/path/sudo
+  "$T"/taskset "$T"/slice-stop "$T"/setup "$T"/mdelta "$T"/apt-mark "$T"/df "$T"/midduty "$T"/hostlive "$T"/nscost "$T"/path/sudo
 mkfifo "$T/burn.fifo" "$T/burn.up"
 for f in calls rscen ascen jscen xscen dscen cscen mscen pscen burn.pids; do : >"$T/$f"; done
 for b in microvm-worker-e24 null-responder-e24 e15-driver-e24 e26-worker; do echo "$b v1" >"$T/bin/$b"; done
@@ -401,7 +402,7 @@ run() {
     E26_RUNG="$T/rung" E26_BASELINE="$T/baseline" E26_CLASSPROBE="$T/classprobe" E26_SETUP="$T/setup" E26_JUDGE="$T/judge" \
     E26_VERDICT="python3 $T/verdict.py" E26_SMT="$T/smt" E26_CSTATES="$T/cstates" E26_CSTATE="$T/cstate" E26_C1E="$T/c1e" \
     E26_TURBO="$T/turbo" E26_CAP="$T/cap" E26_CHRT="$T/chrt" E26_CHECK_PREDICTIONS="${CHECKP_REAL:-$T/checkp}" E26_MEASURED_DELTA="$T/mdelta" E26_SLICE_STOP="$T/slice-stop" E26_STRESS_NG="${SNG:-}" \
-    E26_PINCHECK="$T/pincheck" E26_TASKSET="$T/taskset" E26_MIDDUTY="$T/midduty" E26_APT_MARK="$T/apt-mark" E26_DF="$T/df" E26_HOST_LIVE_TEST="$T/hostlive" \
+    E26_PINCHECK="$T/pincheck" E26_TASKSET="$T/taskset" E26_MIDDUTY="$T/midduty" E26_APT_MARK="$T/apt-mark" E26_DF="$T/df" E26_HOST_LIVE_TEST="$T/hostlive" E26_NSCOST="$T/nscost 500" \
     bash "$CHAIN" "$@"
 }
 reset() {
@@ -902,10 +903,12 @@ echo Y >"$T/sys/module/overlay/parameters/index"
 out=$(run bringup 2>&1)
 check "bringup: exit 0, the host shipped after it" "$?/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)" "0/on/0/0/0/shipped"
 check "bringup: the checks in order (midduty before setup, so setup.sh 8d records its corpus; live tests, X1 dry run, c1e, cpuidle deep and shallow)" \
-  "$(calls_of apt-mark df midduty setup hostlive smt turbo pincheck c1e cstates cstate)" \
-  "apt-mark showhold;df $T/root;midduty ;setup ;hostlive ;smt off;turbo pin 2700000;pincheck 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
+  "$(calls_of apt-mark df midduty setup hostlive nscost smt turbo pincheck c1e cstates cstate)" \
+  "apt-mark showhold;df $T/root;midduty ;setup ;hostlive ;nscost 500;smt off;turbo pin 2700000;pincheck 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
 check "bringup: rung.sh's own pin check (lib.sh e15_pin_bad) passes on the SMT-off pinned host (48 online), and the snapshot is written" \
   "$(grep -c "rung.sh's pin check: pinned (SMT off)" "$T/out/bringup-x1dry.log")/$(wc -l <"$T/out/bringup-policies.shipped" | tr -d ' ')" "1/96"
+check "bringup records the per-Exec unshare -m cost with 500 overlays mounted (nscost.sh)" \
+  "$(grep -c '^nscost: unshare -m true: 0 overlays .* ms, 500 overlays .* ms' "$T/out/bringup-nscost.log")" "1"
 check "bringup records the overlay module's index parameter (review 5106278067)" \
   "$(grep -c "^overlay index=Y ($T/sys/module/overlay/parameters/index)\$" "$T/out/bringup-ovlindex.log")" "1"
 check "bringup writes binaries.sha256 last (four binaries) and records the anchor's burner" \

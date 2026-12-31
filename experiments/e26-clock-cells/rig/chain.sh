@@ -13,7 +13,9 @@
 #                     linux- package); the volume (df -P of /srv/e15); the midduty extraction (extract/midduty.sh,
 #                     once, before setup.sh, whose step 8d records the corpus); setup.sh (E26=1: the netns, the host
 #                     arm's pieces); the overlay module's index parameter (recorded); the host wrapper's live tests
-#                     (tests/host.test.sh as root, its live kill check run, not skipped); the X1 dry run (SMT off, pin,
+#                     (tests/host.test.sh as root, its live kill check run, not skipped); the per-Exec `unshare -m`
+#                     cost with 500 overlays mounted (nscost.sh, recorded: each Exec copies the host's mounts, the
+#                     rung's key overlays among them); the X1 dry run (SMT off, pin,
 #                     every online policy pinned, then unpin, SMT on and every cpufreq policy back at its snapshot, as
 #                     X1's restore); c1e.sh status; the cpuidle disable effect on the idle host (cstates.sh deep and
 #                     shallow, each a 60 s cstate.sh window and the manipulation check, then base); which burner the
@@ -106,7 +108,7 @@
 # failed bring-up check, 2 refused or usage, 4 halted, 6 refused: an unsealed part.
 # Test hooks: E26_RUNG E26_BASELINE E26_CLASSPROBE E26_SETUP E26_JUDGE E26_VERDICT E26_HOSTCHECK E26_SMT E26_CSTATES
 # E26_CSTATE E26_C1E E26_TURBO E26_CAP E26_CLOCK E26_MEASURED_DELTA E26_SLICE_STOP E26_STRESS_NG E26_TASKSET E26_MIDDUTY
-# E26_APT_MARK E26_DF E26_HOST_LIVE_TEST E26_CHRT E26_CHECK_PREDICTIONS replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
+# E26_APT_MARK E26_DF E26_HOST_LIVE_TEST E26_NSCOST E26_CHRT E26_CHECK_PREDICTIONS replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
 # E26_PREDICTIONS E26_ROOT E24_PROC E24_SYS E24_MANIFEST E24_STATE_DIR the paths.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -150,6 +152,8 @@ MIDDUTY=${E26_MIDDUTY:-bash $HERE/../extract/midduty.sh}
 APT_MARK=${E26_APT_MARK:-apt-mark}
 DF=${E26_DF:-df -P}
 PINCHECK=${E26_PINCHECK:-} # rung.sh's own pin check (lib.sh e15_pin_bad) for the X1 dry run (ruling R24); see pincheck
+# the host arm's per-Exec unshare -m cost with 500 overlays mounted (nscost.sh, as root; review 5106278067's follow-up)
+NSCOST=${E26_NSCOST:-sudo -n env E24_MANIFEST=$MANIFEST E26_NSCOST_DIR=$ROOT/e26/nscost bash $HERE/nscost.sh 500}
 HOST_LIVE_TEST=${E26_HOST_LIVE_TEST:-sudo -n env E26_LIVE_ROOTFS=$ROOT/e26/rootfs bash $HERE/tests/host.test.sh}
 CL="python3 $E24R/chainlib.py"
 C26="python3 $HERE/chain26.py"
@@ -804,6 +808,7 @@ bringup)
   step "setup.sh (E26=1)" setup $SETUP || bringup_failed setup
   step "overlay index" ovlindex overlay_index || bringup_failed ovlindex
   step "host wrapper live tests" host-live host_live || bringup_failed host-live
+  step "unshare -m cost with 500 overlays mounted" nscost $NSCOST || bringup_failed nscost
   snapshot
   step "X1 dry run" x1dry x1_dry || bringup_failed x1dry
   step "c1e.sh status" c1e $C1E status || bringup_failed c1e

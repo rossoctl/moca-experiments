@@ -1075,7 +1075,7 @@ e26_host_seed() {
   refuse_outside_root "$E26_HOST_WS_ROOT"
   refuse_outside_root "$E26_MERGED"
   m_change "e26-host: $((n * k + 1)) key overlays mounted host-wide at $E26_MERGED/<key> (lowerdir $E26_ROOTFS, upper and work $E26_UPPER/<key>; rung $run)" \
-    "for d in $E26_MERGED/*; do mountpoint -q \$d && umount \$d; done"
+    "for d in $E26_MERGED/*; do if mountpoint -q \"\$d\"; then sudo -n umount \"\$d\"; fi; done"
   sudo -n bash -c '
     set -e
     up=$1 ws=$2 tpl=$3 run=$4 n=$5 k=$6 merged=$7 lower=$8 probe=$9

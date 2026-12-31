@@ -420,8 +420,36 @@ check "lib.sh: e26_host_seed mounts one overlay per key host-wide (six keys and 
   "$(grep -c '^mount -t overlay ' "$T/ovl.log")/$(sort "$T/ovl.state" | sed "s#^$R/e26/merged/##" | tr '\n' ' ')/$(grep -cxF "mount -t overlay overlay -o lowerdir=$R/e26/rootfs,upperdir=$R/e26/upper/e15-r2-1-2/upper,workdir=$R/e26/upper/e15-r2-1-2/work $R/e26/merged/e15-r2-1-2" "$T/ovl.log")" \
   "7/e15-r2-0-0 e15-r2-0-1 e15-r2-0-2 e15-r2-1-0 e15-r2-1-1 e15-r2-1-2 e26-banner-probe /1"
 check "lib.sh: e26_host_seed unmounts an earlier rung's overlay first, and records the mounts in the manifest with their undo, before them" \
-  "$(head -1 "$T/ovl.log")/$(grep -c "e26-host: 7 key overlays mounted host-wide at $R/e26/merged/<key> .* | UNDO: for d in $R/e26/merged/\*; do mountpoint -q \\\$d && umount \\\$d; done" "$T/lib-m.md")" \
+  "$(head -1 "$T/ovl.log")/$(grep "e26-host: 7 key overlays mounted host-wide at $R/e26/merged/<key> " "$T/lib-m.md" | grep -cF "| UNDO: for d in $R/e26/merged/*; do if mountpoint -q \"\$d\"; then sudo -n umount \"\$d\"; fi; done")" \
   "umount $R/e26/merged/e15-old-0-0/1"
+# the UNDO replayed as teardown.sh replays it (bash -c, unprivileged, sudo -n for the umount): with nothing mounted
+# it succeeds (no Retry section); with one key still mounted it unmounts it
+cp "$T/ovl.state" "$T/ovl.saved"
+grep 'e26-host: 7 key overlays mounted host-wide' "$T/lib-m.md" >"$T/td-m.md"
+: >"$T/ovl.state"
+: >"$T/ovl.log"
+tdrun() {
+  env -u E26 E15_HOST_PROFILE=fresh-metal E15_ROOT="$R" E15_TEST_ROOT="$R" E15_TEST_PINS="$PINS" E15_MEMINFO="$T/meminfo" \
+    E15_MANIFEST="$T/td-m.md" E15_TEARDOWN_VERIFY=0 PATH="$CP:$PATH" bash "$RIG/teardown.sh" >"$T/td.out" 2>&1
+  echo $?
+}
+check "lib.sh: the overlays' UNDO, replayed by teardown.sh with nothing mounted, exits 0 (no Retry section, no umount)" \
+  "$(tdrun)/$(grep -c '^## Retry' "$T/td-m.md")/$(grep -c 'replayed (exit 0): for d in' "$T/td-m.md")/$(grep -c . "$T/ovl.log")" "0/0/1/0"
+grep 'e26-host: 7 key overlays mounted host-wide' "$T/lib-m.md" >"$T/td-m.md"
+echo "$R/e26/merged/e15-r2-0-1" >"$T/ovl.state"
+check "lib.sh: the overlays' UNDO, replayed by teardown.sh, unmounts a key still mounted (sudo -n umount)" \
+  "$(tdrun)/$(cat "$T/ovl.log")/$(grep -c . "$T/ovl.state")" "0/umount $R/e26/merged/e15-r2-0-1/0"
+# nscost.sh (bring-up): N scratch overlays mounted for the unshare -m timing, recorded first, all gone after
+: >"$T/ovl.state"
+: >"$T/ovl.log"
+printf '#!/usr/bin/env bash\necho "unshare $*" >>"%s"\n' "$T/ovl.log" >"$CP/unshare"
+chmod +x "$CP/unshare"
+: >"$T/nsc-m.md"
+nsc=$(env PATH="$CP:$PATH" E24_MANIFEST="$T/nsc-m.md" E26_NSCOST_DIR="$T/nscost" E26_NSCOST_REPS=3 bash "$E26R/nscost.sh" 4 2>&1)
+check "nscost.sh: times unshare -m true at 0 and at N overlays, mounts N, unmounts all, removes its dir, manifest first" \
+  "$?/$(sed -E 's/[0-9]+\.[0-9]+ ms/<t> ms/g' <<<"$nsc")/$(grep -c '^mount -t overlay ' "$T/ovl.log")/$(grep -c '^unshare -m true$' "$T/ovl.log")/$(grep -c . "$T/ovl.state")/$([ -e "$T/nscost" ] && echo dir)/$(grep -c "4 scratch overlays mounted at $T/nscost/m/<i> .* | UNDO: for d in $T/nscost/m/\*; do if mountpoint" "$T/nsc-m.md")" \
+  "0/nscost: unshare -m true: 0 overlays <t> ms, 4 overlays <t> ms (median of 3)/4/6/0//1"
+mv "$T/ovl.saved" "$T/ovl.state" # the seed's seven mounts again, for the unmount checks below
 lsh 'e26_host_unmount e26-banner-probe' E26=1 PATH="$CP:$PATH" >/dev/null
 check "lib.sh: e26_host_unmount KEY unmounts that key's overlay only (the banner probe's), one manifest note" \
   "$?/$(grep -c . "$T/ovl.state")/$(grep -c "$R/e26/merged/e26-banner-probe" "$T/ovl.state")/$(grep -c "e26-host: 1 key overlay(s) unmounted from $R/e26/merged (e26-banner-probe)" "$T/lib-m.md")" "0/6/0/1"

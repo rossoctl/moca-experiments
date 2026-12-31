@@ -249,9 +249,9 @@ After those runs, refit (`fit.py`), regenerate (`predict.py`), and re-check the 
 3. **The clock term above an occupancy of 0.7** (the C-state check). A saturating clock term, or M2's refit on E26's
    residency captures, are the candidates.
 4. **The sharing intercept g0 = 0.124 is the level of A′'s rows below the knee (occupancy 0.61), on SPEC §4.1's
-   pooled reading.** It is about cell C's base (about 0.13). The brief's consumer "E24's per-class N = 1 spread from the calibrations" is not a separate input here: g0 carries
-   the base tail. Candidate: a per-arm base from each arm's N = 1 long-call p95 (A′: resident 1.010, sbx 1.070,
-   lease 1.056).
+   pooled reading.** It is about cell C's base (about 0.13). The brief's consumer "E24's per-class N = 1 spread
+   from the calibrations" is not a separate input here: g0 carries the base tail. Candidate: a per-arm base from
+   each arm's N = 1 long-call p95 (A′: resident 1.010, sbx 1.070, lease 1.056).
 5. **Unmodelled:**
    - the lease's real admission budget (`memory_budget`);
    - resident memory growth past the 3600 s at which E24's 106 MiB was measured. C′ runs resident at 7200 s, and
