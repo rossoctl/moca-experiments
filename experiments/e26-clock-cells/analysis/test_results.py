@@ -1,0 +1,196 @@
+"""Tests for results.py (SPEC §9, §11): RESULTS.md and the figures from the mini fixture (testdata/make_mini.py).
+
+Run: python3 -m pytest experiments/e26-clock-cells/analysis/test_results.py -q
+(E24's analysis has files of the same names: run the two suites in separate pytest invocations.)
+"""
+import json
+import os
+import re
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import results as R  # noqa: E402
+import test_check_predictions as TC  # noqa: E402
+from _e24 import holds  # noqa: E402
+
+RUNS = TC.RUNS
+E26 = TC.E26
+
+
+@pytest.fixture(scope="module")
+def meas():
+    return R.measure(RUNS, base_khz=2400000)
+
+
+def report(tmp_path, pred, meas):
+    pp = tmp_path / "pred.json"
+    pp.write_text(json.dumps(pred))
+    out = tmp_path / "out"
+    assert R.main([RUNS, str(out), "--predictions", str(pp), "--base-khz", "2400000"], meas=meas) == 0
+    return (out / "RESULTS.md").read_text()
+
+
+def sections(md):
+    """{heading: body} for the "## " sections, in order."""
+    out, cur = {}, None
+    for line in md.splitlines():
+        if line.startswith("## "):
+            cur = line[3:].strip()
+            out[cur] = []
+        elif cur:
+            out[cur].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def tables(md):
+    """[(rows, the lines after the table up to the next table or heading)] for every markdown table."""
+    lines, out, i = md.splitlines(), [], 0
+    while i < len(lines):
+        if lines[i].startswith("|"):
+            j = i
+            while j < len(lines) and lines[j].startswith("|"):
+                j += 1
+            k = j
+            while k < len(lines) and not lines[k].startswith(("|", "#")):
+                k += 1
+            out.append((lines[i:j], "\n".join(lines[j:k])))
+            i = k
+        else:
+            i += 1
+    return out
+
+
+def test_report_leads_with_sealed_table_and_labels_unsealed(tmp_path, meas):
+    md = report(tmp_path, TC.filled(("m_sealed", "full_sealed")), meas)
+    heads = [line[3:] for line in md.splitlines() if line.startswith("## ")]
+    assert heads[0] == R.SEALED_TITLE and heads[1] == R.UNSEALED_TITLE
+    s = sections(md)
+    sealed, unsealed = s[R.SEALED_TITLE], s[R.UNSEALED_TITLE]
+    for part in ("TA", "H", "X1"):
+        assert re.search(r"^\| %s \|" % part, sealed, re.M), part
+    for part in ("TC", "D", "Cp", "X2"):
+        assert not re.search(r"^\| %s \|" % part, sealed, re.M), part
+        assert re.search(r"^\| %s \| UNSEALED" % part, unsealed, re.M), part
+    rows = [x for x in unsealed.splitlines() if x.startswith("| ") and not x.startswith("| part")]
+    assert rows and all("UNSEALED" in x for x in rows)
+    # with nothing sealed, the sealed table says so and every reading is labelled
+    md = report(tmp_path, TC.template(), meas)
+    s = sections(md)
+    assert "No part is sealed" in s[R.SEALED_TITLE]
+    assert "| TA | UNSEALED" in s[R.UNSEALED_TITLE]
+
+
+def test_report_states_resident_is_level_1(tmp_path, meas):
+    md = report(tmp_path, TC.filled(), meas)
+    n = 0
+    for rows, after in tables(md):
+        if any("e24-resident" in r for r in rows[2:]):
+            n += 1
+            assert R.RESIDENT_NOTE in after, rows[0]
+    assert n >= 5
+    assert "lease level 1" in R.RESIDENT_NOTE and "killed after each command" in R.RESIDENT_NOTE
+    assert md.count(R.RESIDENT_NOTE) >= n
+
+
+def test_every_n_max_carries_rule_clock_and_host(tmp_path, meas):
+    md = report(tmp_path, TC.filled(), meas)
+    s = sections(md)
+    for title in (R.SEALED_TITLE, R.UNSEALED_TITLE):
+        for line in s[title].splitlines():
+            if line.startswith("| ") and not line.startswith("| part") and "N_max" not in line:
+                if re.search(r"\| (TA|TC|H|D|Cp) \|", line):
+                    assert "rule §4.1" in line and re.search(r"clock (shipped|pinned)", line) and "host" in line, line
+    assert "clock pinned 2.7 GHz, SMT off" in s[R.SEALED_TITLE]  # X1's SMT-off rows
+    assert "capped host (mem=192G)" in s[R.SEALED_TITLE]  # D, Cp
+
+
+def test_capacity_in_calls_and_cores(tmp_path, meas):
+    cap = meas["ladders"]["D"]["e24-resident"]["capacity"]
+    share = R.cpu_shares("/srv/e15/src/e15/commands/library.json")
+    # per seed: 4 traces x (5 long test calls of 2000 ms + 1 short read call of 500 ms) completed in a 100 s window
+    calls_s = 24 / 100.0
+    work = (20 * 2000 * share["test"] + 4 * 500 * share["read"]) / 1000.0 / 100.0
+    assert share["test"] > 0 and share["read"] > 0
+    assert cap["n_max_lo"]["n"] == 384 and cap["n_max_lo"]["calls_s"] == pytest.approx(calls_s)
+    assert cap["n_max_lo"]["work_cores"] == pytest.approx(work)
+    ns = meas["ladders"]["D"]["e24-resident"]["n_star"]["n"]
+    assert 384 < ns < 448 and cap["n_star"]["n"] == pytest.approx(ns)
+    assert cap["n_star"]["calls_s"] == pytest.approx(calls_s)  # the same per-seed counts at 384 and 448
+    md = report(tmp_path, TC.filled(), meas)
+    s = sections(md)[R.CAPACITY_TITLE]
+    row = [x for x in s.splitlines() if x.startswith("| D | e24-resident |")]
+    assert row and ("%.2f" % calls_s) in row[0] and ("%.3f" % work) in row[0], row
+    assert "work-core-seconds per second" in s
+
+
+def test_p95_ms_per_class_table(tmp_path, meas):
+    r = meas["ladders"]["D"]["e24-resident"]["readings"][384]
+    # test: 2000 x (slowdown - 1) per trace at 1.20 +- 0.01 x (-1, -1/3, 1/3, 1); read: 20 ms added
+    vals = [2000 * (round(1.20 + 0.01 * o, 4) - 1) for o in (-1.0, -1.0 / 3, 1.0 / 3, 1.0) for _ in range(5)]
+    assert r["class_p95_ms"]["test"] == pytest.approx(holds.percentile(vals, 95))
+    assert r["class_p95_ms"]["read"] == pytest.approx(20.0)
+    md = report(tmp_path, TC.filled(), meas)
+    s = sections(md)[R.CLASS_TITLE]
+    head = s.splitlines()[[i for i, x in enumerate(s.splitlines()) if x.startswith("|")][0]]
+    assert "test" in head and "read" in head
+    row = [x for x in s.splitlines() if x.startswith("| D | e24-resident | 384 |")]
+    assert row and "%.0f" % holds.percentile(vals, 95) in row[0] and "| 20 |" in row[0], row
+
+
+def test_anchor_rejudge_is_information(tmp_path, meas):
+    a = meas["anchor"]
+    assert a["baseline"].endswith(os.path.join("anchor", "e24-resident", "N1", "baseline.json"))
+    ta = {r["n"]: r for r in a["rows"] if r["part"] == "TA"}
+    assert ta[320]["own"] == "fail" and ta[320]["anchor"] == "hold"  # 1.32 x 2000 / 2300 = 1.15
+    assert {r["part"] for r in a["rows"]} == {"TA", "D", "E24 A"}
+    md = report(tmp_path, TC.filled(), meas)
+    s = sections(md)
+    info = [h for h in s if h.startswith(R.INFO_PREFIX)]
+    assert R.ANCHOR_TITLE in info
+    for h, body in s.items():
+        if h != R.ANCHOR_TITLE:
+            assert "anchor" not in body.lower() or h.startswith(R.INFO_PREFIX) or h == R.METHOD_TITLE, h
+    heads = list(s)
+    assert heads.index(R.ANCHOR_TITLE) > heads.index(R.SCORE_TITLE)
+
+
+def test_public_text_and_figures(tmp_path, meas):
+    md = report(tmp_path, TC.filled(), meas)
+    assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", md)  # no address
+    if R._pyplot() is None:
+        assert "figures skipped (matplotlib not installed)" in md
+
+
+def test_figures_with_a_stub_pyplot(tmp_path, meas, monkeypatch):
+    """The figure code path, without matplotlib: a stub records each savefig."""
+    saved = []
+
+    class Ax:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    class Fig:
+        def tight_layout(self):
+            pass
+
+        def savefig(self, p, **k):
+            saved.append(p)
+            open(p, "w").close()
+
+    class Plt:
+        def subplots(self, n, m, **k):
+            return Fig(), [Ax() for _ in range(n)]
+
+        def close(self, fig):
+            pass
+
+    monkeypatch.setattr(R, "_pyplot", lambda: Plt())
+    md = report(tmp_path, TC.filled(), meas)
+    names = sorted(os.path.basename(p) for p in saved)
+    assert names == ["fig-%s.png" % k for k in sorted(R.FIG_PARTS)]
+    for k in R.FIG_PARTS:
+        assert "](fig-%s.png)" % k in md
+    assert R.RESIDENT_NOTE in sections(md)[R.FIG_TITLE]

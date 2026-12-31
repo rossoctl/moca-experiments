@@ -1,0 +1,1 @@
+{"arm":"e26-host","baseline_path":"/srv/e15/runs/default/e26-host/N1/baseline.json","floor_mb":1536,"library":"/srv/e15/src/e15/commands/library.json","n":320,"point":"default","seed":1,"warmup_s":100,"window_s":100}

@@ -98,13 +98,9 @@ def _baseline_key(b):
     return b.get("global_median_ms"), b.get("class_medians") or {}
 
 
-def rung_reading(rung_dirs):
-    """SPEC §4.1 on one rung's counted seed dirs: {"reading": hold|within noise|fail|unread, "seeds": [seed, ...],
-    "cluster": cluster.cluster_reading or None, "nontail_fail_seeds": [seed, ...], "nontail": {seed: [rule, ...]}}.
-    A seed fails a non-tail rule when E24's verdict (e24-verdict.json, rule.judge_rule's rules) has one of
-    results_tables.NONTAIL_RULES False; when most seeds do, the rung reads fail whatever the interval says. RigError
-    when a verdict file is missing or carries a rig error (the resident guard's among them), an input is missing, two
-    dirs are the same seed, or the seeds were judged on different N = 1 baselines."""
+def rung_inputs(rung_dirs):
+    """(seed_calls {seed: calls.jsonl dicts}, the N = 1 baseline dict, nontail {seed: [rule, ...]}) of one rung's
+    counted seed dirs, as rung_reading reads them (cluster.py's inputs). RigError as rung_reading's."""
     seed_calls, nontail, base = {}, {}, None
     for d in rung_dirs:
         seed = _seed_of(d)
@@ -122,6 +118,17 @@ def rung_reading(rung_dirs):
             nontail[seed] = results_tables.seed_nontail_fails(d)
         except (KeyError, TypeError) as e:
             raise RigError("%s: %s has no rule %s" % (d, judge.VERDICT, e))
+    return seed_calls, base, nontail
+
+
+def rung_reading(rung_dirs):
+    """SPEC §4.1 on one rung's counted seed dirs: {"reading": hold|within noise|fail|unread, "seeds": [seed, ...],
+    "cluster": cluster.cluster_reading or None, "nontail_fail_seeds": [seed, ...], "nontail": {seed: [rule, ...]}}.
+    A seed fails a non-tail rule when E24's verdict (e24-verdict.json, rule.judge_rule's rules) has one of
+    results_tables.NONTAIL_RULES False; when most seeds do, the rung reads fail whatever the interval says. RigError
+    when a verdict file is missing or carries a rig error (the resident guard's among them), an input is missing, two
+    dirs are the same seed, or the seeds were judged on different N = 1 baselines."""
+    seed_calls, base, nontail = rung_inputs(rung_dirs)
     seeds = sorted(seed_calls)
     cluster = cluster_reading(seed_calls, base) if seeds else None
     fails = [s for s in seeds if nontail[s]]
@@ -380,8 +387,9 @@ def _counted(n, s, runs, arm, age, drift):
 
 
 def collect(part, arm, out_dir, ladder, tag=None):
-    """{N: rung_reading + "age": {seed: [valid, ...]}, "drift": [seed], "incomplete": [seed]} for every ladder rung
-    OUT_DIR has a run of (see _counted for which run of a seed counts). RigError as the module docstring lists."""
+    """{N: rung_reading + "age": {seed: [valid, ...]}, "drift": [seed], "incomplete": [seed], "dirs": [counted dir]}
+    for every ladder rung OUT_DIR has a run of (see _counted for which run of a seed counts; "dirs" are the ones the
+    reading pooled, for the report's per-rung readings). RigError as the module docstring lists."""
     out = {}
     for n, by in sorted(seed_runs(out_dir, ladder, seeds_for(part), tag).items()):
         counted, age, drift, incomplete = [], {}, [], []
@@ -397,7 +405,7 @@ def collect(part, arm, out_dir, ladder, tag=None):
             if use:
                 counted.append(use)
         rd = rung_reading(counted) if counted else {"reading": None, "seeds": []}
-        rd.update(age=age, drift=drift, incomplete=incomplete)
+        rd.update(age=age, drift=drift, incomplete=incomplete, dirs=counted)
         out[n] = rd
     return out
 
