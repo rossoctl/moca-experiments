@@ -432,6 +432,12 @@ rung_host_restore() {
 }
 # The trap runs under set -e: a kill of a process that already exited, or a failing stop, must not end it before
 # rung_host_restore (each step is guarded).
+# E26's e26-host: once e26_host_seed has started (E26_SEEDED), any exit (the banner check's exit 4, a die, a driver
+# failure, a signal) also unmounts the key overlays host-wide, after stop_rung_units has ended the Execs, so no later
+# stage starts with N*K+1 overlays in the host's namespace (each `unshare -m` pays for them; nscost.sh). Idempotent
+# with step 5's unmount: only keys still mounted are touched. hostcheck.sh shipped refuses a mount left anyway.
+# (review 5110323809)
+E26_SEEDED=0
 cleanup() {
   [ -z "${sampler_pid:-}" ] || kill "$sampler_pid" 2>/dev/null || true
   [ -z "${perf_pid:-}" ] || stop_perf
@@ -439,6 +445,8 @@ cleanup() {
   [ -z "${watchdog_pid:-}" ] || kill "$watchdog_pid" 2>/dev/null || true
   [ -z "${driver_pid:-}" ] || kill "$driver_pid" 2>/dev/null || true
   stop_rung_units || true
+  [ "$E26_SEEDED" != 1 ] || e26_host_unmount ||
+    log "e26-host: WARNING: a key overlay under $E26_MERGED would not unmount on exit (the manifest has it; hostcheck.sh shipped refuses)" || true
   rung_host_restore || true
 }
 # stop_perf: E24's perfsample.sh and its children (sleep, perf stat), as E16's rung-perf.sh stops it. Never fails.
@@ -522,6 +530,7 @@ fi
 # (The VM arms' block below is deliberately not re-indented.)
 if [ "$ARM" = e26-host ]; then
 log "pre-creating $((N * K)) e26-host workspace directories (cp -a --reflink=auto of $(e26_template_ws); K=$K, mean span ${span_min} min)"
+E26_SEEDED=1 # the EXIT trap unmounts from here on, a half-done seed included
 e26_host_seed "$(e26_template_ws)" "$RUN_ID" "$N" "$K"
 else
 log "pre-creating $((N * K)) $WS_COPY workspaces (K=$K, mean span ${span_min} min)"

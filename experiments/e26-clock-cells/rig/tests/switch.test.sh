@@ -4,7 +4,8 @@
 #   - turbo.sh pin and unpin (E24's) with 48 of 96 CPUs offline: only the online policies written and recorded;
 #   - cstates.sh status|base|deep|shallow: deep disables POLL, C1 and C1E; shallow C6; base restores the record;
 #     an unknown layout exits 5 and changes nothing;
-#   - hostcheck.sh shipped: exit 0 only on an unpinned host with SMT on, no cpuidle state disabled and no record.
+#   - hostcheck.sh shipped: exit 0 only on an unpinned host with SMT on, no cpuidle state disabled, no record and no
+#     mount left under the e26-host arm's overlay dirs (a fake $E24_PROC/self/mountinfo).
 # A fake 96-CPU E24_SYS tree (E24's pattern): cpu0-95 with cpufreq policy0-95 (one CPU each, as intel_pstate) and
 # cpuidle states POLL C1 C1E C6. Writing smt/control changes no file in a fake tree, so the test plays the kernel's
 # part (kernel_smt): with SMT off, CPUs 48-95 read online 0, their cpuidle states are gone (Task 5's snapshot shape)
@@ -58,6 +59,12 @@ chmod +x "$T/path/stub"
 for c in sudo reboot systemctl shutdown; do cp "$T/path/stub" "$T/path/$c"; done
 : >"$T/calls"
 printf 'MemTotal:       395316224 kB\n' >"$T/proc/meminfo"
+# the host's mount table (hostcheck.sh reads $E24_PROC/self/mountinfo): the shipped one has nothing under $T/root/e26
+mkdir -p "$T/proc/self"
+MI=$T/proc/self/mountinfo
+MI0='22 1 259:2 / / rw,relatime shared:1 - xfs /dev/nvme0n1p2 rw
+30 22 259:3 / /srv/e15 rw,relatime shared:9 - xfs /dev/nvme1n1 rw'
+printf '%s\n' "$MI0" >"$MI"
 echo intel_pstate >"$CPU/cpu0/cpufreq/scaling_driver"
 echo 0 >"$CPU/intel_pstate/no_turbo"
 echo intel_idle >"$CPU/cpuidle/current_driver"
@@ -111,7 +118,7 @@ kernel_smt() {
   done
 }
 run() {
-  env PATH="$T/path:$PATH" STUB_CALLS="$T/calls" E24_SYS="$T/sys" E24_PROC="$T/proc" E24_MANIFEST="$M" bash "$@"
+  env PATH="$T/path:$PATH" STUB_CALLS="$T/calls" E24_SYS="$T/sys" E24_PROC="$T/proc" E24_MANIFEST="$M" E26_ROOT="$T/root" bash "$@"
 }
 # undo_of TEXT: the UNDO command of the manifest's last line holding TEXT.
 undo_of() { grep -F -- "$1" "$M" | sed -n 's/^- .* | UNDO: //p' | tail -1; }
@@ -321,6 +328,25 @@ check "hostcheck: records left (cstates, turbo off): exit 1, each named" \
 rm -f "$CPREV" "$T/state/e24-no_turbo.prev"
 out=$(run "$HC" shipped 2>&1)
 check "hostcheck: back to shipped: exit 0" "$?" "0"
+# review 5110323809: a key overlay left by a rung that died after e26_host_seed, or an nscost.sh scratch overlay
+printf '%s\n' "$MI0" "41 30 0:61 / $T/root/e26/merged/e15-h-0-0 rw - overlay overlay rw,lowerdir=$T/root/e26/rootfs" \
+  "42 30 0:62 / $T/root/e26/merged/e26-banner-probe rw - overlay overlay rw" >"$MI"
+out=$(run "$HC" shipped 2>&1)
+check "hostcheck: key overlays left under \$E26_ROOT/e26/merged: exit 1, counted and named" \
+  "$?/$(grep -c "2 mount(s) left under $T/root/e26/merged (e26-host key overlay" <<<"$out")" "1/1"
+printf '%s\n' "$MI0" "43 30 0:63 / $T/root/e26/nscost/m/7 rw - overlay overlay rw" >"$MI"
+out=$(run "$HC" shipped 2>&1)
+check "hostcheck: an nscost.sh scratch overlay left: exit 1, named" \
+  "$?/$(grep -c "1 mount(s) left under $T/root/e26/nscost (nscost.sh" <<<"$out")" "1/1"
+printf '%s\n' "$MI0" "44 30 0:64 / $T/root/e26/merged-old rw - xfs /dev/x rw" "45 30 0:65 / $T/root/e26 rw - xfs /dev/y rw" >"$MI"
+out=$(run "$HC" shipped 2>&1)
+check "hostcheck: a mount beside the overlay dirs (merged-old, e26 itself) is not one of them: exit 0" "$?" "0"
+rm -f "$MI"
+out=$(run "$HC" shipped 2>&1)
+check "hostcheck: no readable mount table: exit 1, named" "$?/$(grep -c "cannot read the mount table $MI" <<<"$out")" "1/1"
+printf '%s\n' "$MI0" >"$MI"
+out=$(run "$HC" shipped 2>&1)
+check "hostcheck: mounts cleared: exit 0" "$?" "0"
 out=$(run "$HC" 2>&1)
 check "hostcheck: no verb is usage, exit 2" "$?/$(grep -c usage <<<"$out")" "2/1"
 

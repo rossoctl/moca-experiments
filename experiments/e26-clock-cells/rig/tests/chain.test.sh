@@ -38,6 +38,8 @@ NAMES=(POLL C1 C1E C6)
 mkdir -p "$T/path" "$T/state" "$T/out" "$T/e24out" "$T/runs" "$T/bin" "$T/proc" "$T/root/corpora/midduty" \
   "$CPU/cpu0/cpufreq" "$CPU/intel_pstate" "$CPU/smt" "$CPU/cpuidle"
 printf 'MemTotal:       395316224 kB\nMemAvailable:   150000000 kB\n' >"$T/proc/meminfo"
+mkdir -p "$T/proc/self" # hostcheck.sh's mount table: nothing under $E26_ROOT/e26
+printf '22 1 259:2 / / rw,relatime shared:1 - xfs /dev/nvme0n1p2 rw\n' >"$T/proc/self/mountinfo"
 echo intel_pstate >"$CPU/cpu0/cpufreq/scaling_driver"
 echo 2400000 >"$CPU/cpu0/cpufreq/base_frequency"
 echo 0 >"$CPU/intel_pstate/no_turbo"
@@ -99,8 +101,14 @@ fi
 [ "$1 ${TERM_ON_UNPIN:-}" != "unpin 1" ] || kill -TERM "$PPID"
 bash "$REAL_TURBO" "$@"
 rc=$?
-# UNPIN_BREAK=POLICY:KHZ: after an unpin, something else writes POLICY's scaling_max_freq (the policy compare's case)
-[ "$1" != unpin ] || [ -z "${UNPIN_BREAK:-}" ] || echo "${UNPIN_BREAK#*:}" >"$POL_DIR/${UNPIN_BREAK%%:*}/scaling_max_freq"
+# UNPIN_BREAK=POLICY:KHZ: after an unpin, something else writes POLICY's scaling_max_freq (the policy compare's case).
+# The write is refused, as the kernel's EBUSY, while POLICY's CPU is offline: the smt stub's chmod alone does not stop
+# root, so the suite run as root would land the write during X1's SMT-off unpin (review: "want 1/1/1, got 4/1/1").
+if [ "$1" = unpin ] && [ -n "${UNPIN_BREAK:-}" ]; then
+  bp=$POL_DIR/${UNPIN_BREAK%%:*}
+  [ "$(cat "$E24_SYS/devices/system/cpu/cpu$(cat "$bp/affected_cpus")/online" 2>/dev/null || echo 1)" = 0 ] ||
+    echo "${UNPIN_BREAK#*:}" >"$bp/scaling_max_freq"
+fi
 exit "$rc"
 S
 cat >"$T/smt" <<'S'

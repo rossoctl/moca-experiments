@@ -7,9 +7,14 @@
 #              (e26-smt.prev) and cstates.sh (e26-cstates.prev), in $E24_STATE_DIR;
 #            - unpinned: no online cpufreq policy with scaling_min_freq = scaling_max_freq (a pin with its record lost);
 #            - SMT on: smt/control reads on, and no CPU reads online 0;
-#            - no cpuidle state disabled on any online CPU.
+#            - no cpuidle state disabled on any online CPU;
+#            - no mount left (in this namespace, the host's) under the e26-host arm's key overlays, $ROOT/e26/merged
+#              (rung.sh's e26_host_seed; review 5110323809), or nscost.sh's scratch overlays, $ROOT/e26/nscost: each
+#              `unshare -m` a later stage makes pays for every mount the host holds (nscost.sh). An unreadable mount
+#              table is refused too.
 # Read-only: it changes nothing. The paths as turbo.sh's: E24_MANIFEST/E15_MANIFEST (default ~/e15-manifest.md),
-# E24_STATE_DIR (default the manifest's directory), E24_SYS replaces /sys (tests).
+# E24_STATE_DIR (default the manifest's directory), E24_SYS replaces /sys and E24_PROC /proc (tests); E26_ROOT the rig
+# root (default /srv/e15), as chain.sh's.
 set -uo pipefail
 USAGE="usage: hostcheck.sh shipped"
 [ "${1:-}" = shipped ] || {
@@ -17,6 +22,8 @@ USAGE="usage: hostcheck.sh shipped"
   exit 2
 }
 SYS=${E24_SYS:-/sys}
+PROC=${E24_PROC:-/proc}
+ROOT=${E26_ROOT:-/srv/e15}
 MANIFEST=${E24_MANIFEST:-${E15_MANIFEST:-$HOME/e15-manifest.md}}
 SDIR=${E24_STATE_DIR:-$(dirname "$MANIFEST")}
 CPU=$SYS/devices/system/cpu
@@ -74,8 +81,21 @@ while read -r c n; do
   [ -z "$n" ] || left "cpuidle $n disabled on $c CPU(s) (cstates.sh base)"
 done < <(printf '%s' "$dis" | sort | uniq -c)
 
+# Mount points are mountinfo's field 5 (octal escapes such as \040 left as they are: the rig's paths have none).
+mi=$PROC/self/mountinfo
+if mnts=$(awk '{print $5}' "$mi" 2>/dev/null) && [ -n "$mnts" ]; then
+  for r in "$ROOT/e26/merged e26-host key overlay(s): rung.sh's EXIT trap or e26_host_unmount; teardown.sh replays the UNDO" \
+    "$ROOT/e26/nscost nscost.sh scratch overlay(s): the manifest's e26 nscost UNDO"; do
+    d=${r%% *}
+    c=$(awk -v d="$d" '$0 == d || index($0, d "/") == 1' <<<"$mnts" | wc -l | tr -d ' ')
+    [ "$c" = 0 ] || left "$c mount(s) left under $d (${r#* })"
+  done
+else
+  left "cannot read the mount table $mi (no mount check)"
+fi
+
 if [ "$bad" = 0 ]; then
-  echo "hostcheck.sh: shipped (unpinned, SMT on, no cpuidle state disabled, no switch record)"
+  echo "hostcheck.sh: shipped (unpinned, SMT on, no cpuidle state disabled, no switch record, no e26 overlay left)"
   exit 0
 fi
 echo "hostcheck.sh: $bad thing(s) left changed: the stage stops before it changes anything" >&2

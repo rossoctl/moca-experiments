@@ -5466,6 +5466,15 @@ test_e26_host_rung() {
   rc=$?
   check "e26 rung: a start line without quota: the rung refuses to start (exit 4), the driver not started" \
     "$rc/$(grep -c '^driver$' "$SORD")/$(grep -c 'first start line has no quota=100%' "$TMP/ship-rung.out")" "4/0/1"
+  # review 5110323809: an exit after e26_host_seed leaves no key overlay mounted host-wide (the EXIT trap unmounts)
+  check "e26 rung: the banner check's exit 4 leaves no key overlay mounted (every overlay the seed mounted is unmounted)" \
+    "$(grep -c '^mount -t overlay ' "$SORD")/$(grep -c '^umount ' "$SORD")/$(grep -c . "$RS/e26-mounts")" \
+    "$(($(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-*' | wc -l) + 1))/$(($(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-*' | wc -l) + 1))/0"
+  e26rung STUB_DRIVER_TERM=1
+  rc=$?
+  check "e26 rung: a SIGTERM while the driver runs: the rung fails and leaves no key overlay mounted" \
+    "$([ "$rc" != 0 ] && echo failed)/$(grep -c '^driver$' "$SORD")/$(grep -c '^mount -t overlay ' "$SORD")/$(grep -c . "$RS/e26-mounts")" \
+    "failed/1/$(($(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-*' | wc -l) + 1))/0"
   e26rung E26_BANNER_ROOT=/srv/e15/workspaces
   rc=$?
   check "e26 rung: a banner with another workspace root: exit 4, the driver not started" \
