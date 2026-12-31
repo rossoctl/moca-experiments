@@ -134,7 +134,10 @@ in a **rig wrapper**, a root-owned script that the worker runs as its `bash`. Fo
    netns `e26-host`, entered with `nsenter`). The VM arms' guests have no network device on this rig (E24's VMs run
    without egress), so loopback only is the guest's network.
 3. **Builds the root.** An overlay over a read-only extraction of the guest image's root filesystem (the image E24's
-   golden snapshot was built from), with a per-session upper layer for `$HOME` and caches, and a tmpfs `/tmp`.
+   golden snapshot was built from), with a per-session upper layer for `$HOME` and caches, and a tmpfs `/tmp`. The
+   overlay is one per session, mounted once when the rung seeds the workspaces and unmounted at its end; each Exec
+   binds it in its own mount namespace, so a session's overlapping Execs share one mount, as a VM's share one
+   filesystem.
 4. **Mounts the workspace.** The session's workspace is extracted from the same template as the VM arms' (the VM
    arms use reflinked images; `host` uses a directory copy on the same volume) and bind-mounted where the guest has
    it.

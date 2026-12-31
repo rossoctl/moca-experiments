@@ -1011,7 +1011,9 @@ E15_VMCG=$E15_CG/e15-vms.slice
 #   E26_SHIM_DIR      the wrapper, installed as $E26_SHIM_DIR/bash (setup.sh): first on the worker's PATH, so the
 #                     reference worker's `bash -c CMD` (remote-worker/internal/exec/runner.go) runs it
 #   E26_UPPER         per-session overlay upper and work dirs ($E26_UPPER/<key>/{upper,work}), wiped every rung
-#   E26_MERGED        the overlay's mount point, in each Exec's own mount namespace only
+#   E26_MERGED        the per-key overlays' mount points, $E26_MERGED/<key>: mounted host-wide once per key when the
+#                     rung seeds the workspaces (e26_host_seed) and unmounted at its end (e26_host_unmount); each Exec
+#                     binds its key's in its own mount namespace (host-exec.sh; review 5106278067)
 #   E26_TEMPLATE_WS   each workspace template's tree, extracted (setup.sh) from its image: $E26_TEMPLATE_WS/<stamp>
 #   E26_HOST_WS_ROOT  the worker's SH_WORKSPACE_ROOT: one directory copy of the template tree per key (e26_host_seed)
 #   E26_GUEST_WS      where the guest has its workspace, read at Step 1 (Task 4) from E24's leaf e17b-55236bf1-1024 on
@@ -1059,27 +1061,65 @@ fi
 # e26_template_ws: the current point's template tree (points.sh E15_P_TEMPLATE_STAMP), under E26=1.
 e26_template_ws() { echo "$E26_TEMPLATE_WS/$E15_P_TEMPLATE_STAMP"; }
 
-# e26_host_seed TEMPLATE_TREE RUN N K: the e26-host rung's workspaces (rung.sh step 2): every session's overlay upper
-# from earlier rungs removed, then one directory copy of the template tree per key, $E26_HOST_WS_ROOT/e15-RUN-s-q
-# (cp -a --reflink=auto: reflinked on the XFS volume), before t0. The VM arms' reflinked images hold the same tree.
+# e26_host_seed TEMPLATE_TREE RUN N K: the e26-host rung's workspaces (rung.sh step 2), before t0: any key overlay an
+# earlier rung left mounted unmounted (a mount that stays refuses the seed: nothing is removed under it), every
+# session's overlay upper from earlier rungs removed, then one directory copy of the template tree per key,
+# $E26_HOST_WS_ROOT/e15-RUN-s-q (cp -a --reflink=auto: reflinked on the XFS volume), and one overlay per key mounted
+# host-wide at $E26_MERGED/<key> (lower $E26_ROOTFS, upper and work $E26_UPPER/<key>/{upper,work}), the banner
+# probe's key ($E26_PROBE_KEY) among them. The VM arms' reflinked images hold the same tree. The mounts go in the
+# manifest, with their undo, before they are made.
 e26_host_seed() {
   local tpl=$1 run=$2 n=$3 k=$4
   [ -d "$tpl" ] || die "e26-host: no template tree $tpl (run E26=1 setup.sh)"
   refuse_outside_root "$E26_UPPER"
   refuse_outside_root "$E26_HOST_WS_ROOT"
+  refuse_outside_root "$E26_MERGED"
+  m_change "e26-host: $((n * k + 1)) key overlays mounted host-wide at $E26_MERGED/<key> (lowerdir $E26_ROOTFS, upper and work $E26_UPPER/<key>; rung $run)" \
+    "for d in $E26_MERGED/*; do mountpoint -q \$d && umount \$d; done"
   sudo -n bash -c '
     set -e
-    up=$1 ws=$2 tpl=$3 run=$4 n=$5 k=$6
+    up=$1 ws=$2 tpl=$3 run=$4 n=$5 k=$6 merged=$7 lower=$8 probe=$9
+    for d in "$merged"/*; do
+      if [ -d "$d" ] && mountpoint -q "$d"; then umount "$d" || true; fi # one that stays is refused below
+    done
+    for d in "$merged"/*; do
+      if [ -d "$d" ] && mountpoint -q "$d"; then echo "e26-host: $d is still mounted" >&2; exit 1; fi
+    done
     rm -rf "$up" "$ws"
     mkdir -p -m 0700 "$up"
-    mkdir -p -m 0755 "$ws"
+    mkdir -p -m 0755 "$ws" "$merged"
+    ovl() {
+      mkdir -p "$up/$1/upper" "$up/$1/work" "$merged/$1"
+      mount -t overlay overlay -o "lowerdir=$lower,upperdir=$up/$1/upper,workdir=$up/$1/work" "$merged/$1"
+    }
     for ((s = 0; s < n; s++)); do
       for ((q = 0; q < k; q++)); do
         d="$ws/e15-$run-$s-$q"
         mkdir "$d"
         cp -a --reflink=auto "$tpl/." "$d/"
+        ovl "e15-$run-$s-$q"
       done
-    done' _ "$E26_UPPER" "$E26_HOST_WS_ROOT" "$tpl" "$run" "$n" "$k"
+    done
+    ovl "$probe"' _ "$E26_UPPER" "$E26_HOST_WS_ROOT" "$tpl" "$run" "$n" "$k" "$E26_MERGED" "$E26_ROOTFS" "$E26_PROBE_KEY"
+}
+
+# e26_host_unmount [KEY]: unmount KEY's overlay (or every key's) from $E26_MERGED, host-wide (rung.sh: the probe's after
+# the banner check, every key's at the rung's end, beside e26_host_leftover). A process still inside an Exec keeps its
+# own namespace's copy until stop_rung_units kills it. One manifest line; 1 when an unmount fails (the next seed
+# refuses while a mount stays).
+e26_host_unmount() {
+  local n rc=0
+  n=$(sudo -n bash -c '
+    merged=$1 key=$2 n=0
+    for d in "$merged"/*; do
+      [ -n "$key" ] && [ "$d" != "$merged/$key" ] && continue
+      [ -d "$d" ] && mountpoint -q "$d" || continue
+      umount "$d" || exit 1
+      n=$((n + 1))
+    done
+    echo "$n"' _ "$E26_MERGED" "${1:-}") || rc=1
+  m_note "e26-host: ${n:-?} key overlay(s) unmounted from $E26_MERGED${1:+ ($1)}$([ "$rc" = 0 ] || echo ': an unmount FAILED')"
+  return "$rc"
 }
 
 # e26_host_banner_check WORKER_LOG HOST_LOG: the e26-host rung's banner check (rung.sh; a mismatch is exit 4). Passes
@@ -1128,18 +1168,21 @@ e26_host_banner_check() {
 # e26_rootfs_ro: $E26_ROOTFS is a mount point mounted read-only (setup.sh's bind onto itself).
 e26_rootfs_ro() { findmnt -rn -o OPTIONS -M "$E26_ROOTFS" 2>/dev/null | tr ',' '\n' | grep -qx ro; }
 
-# e26_host_leftover OUT [CGROUP_DIR]: what is still running in e15-host.slice (default $E26_HOST_CG) at the rung's end,
-# before stop_rung_units kills it (review M2): the worker kills an Exec's group only on a timeout or an Abort, so a
-# command's background child (`x &`) outlives a normal Exec. Writes {"slice", "present", "scopes", "tasks"} to OUT:
-# scopes = the *.scope directories under it, tasks = every pid in their cgroup.procs (recursively). Never fails.
+# e26_host_leftover OUT [CGROUP_DIR] [HOST_LOG]: what is still running in e15-host.slice (default $E26_HOST_CG) at the
+# rung's end, before stop_rung_units kills it (review M2): the worker kills an Exec's group only on a timeout or an
+# Abort, so a command's background child (`x &`) outlives a normal Exec. Writes {"slice", "present", "scopes",
+# "tasks", "exit125"} to OUT: scopes = the *.scope directories under it, tasks = every pid in their cgroup.procs
+# (recursively), exit125 = the wrapper's "e26-host exit=125" lines in HOST_LOG (default OUT's dir's host-exec.log: the
+# Execs whose setup failed, review 5106278067). Never fails.
 e26_host_leftover() {
-  local out=$1 cg=${2:-$E26_HOST_CG} present=false scopes=0 tasks=0
+  local out=$1 cg=${2:-$E26_HOST_CG} hlog=${3:-$(dirname "$1")/host-exec.log} present=false scopes=0 tasks=0 x125=0
   if [ -d "$cg" ]; then
     present=true
     scopes=$(find "$cg" -mindepth 1 -maxdepth 1 -type d -name '*.scope' 2>/dev/null | wc -l | tr -d ' ')
     tasks=$(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null | grep -c . || true)
   fi
-  printf '{"slice": "%s", "present": %s, "scopes": %s, "tasks": %s}\n' "$E26_HOST_SLICE" "$present" "${scopes:-0}" "${tasks:-0}" >"$out" || true
+  [ ! -f "$hlog" ] || x125=$(grep -c '^e26-host exit=125 ' "$hlog" 2>/dev/null || true)
+  printf '{"slice": "%s", "present": %s, "scopes": %s, "tasks": %s, "exit125": %s}\n' "$E26_HOST_SLICE" "$present" "${scopes:-0}" "${tasks:-0}" "${x125:-0}" >"$out" || true
 }
 
 # e26_require_host: the host is set up for e26-host (start_worker, before the worker starts): the e26-worker build,

@@ -5419,6 +5419,11 @@ mkdir -p "$RS/workspaces/e26-host/e26-banner-probe" "$RS/e26/upper/e26-banner-pr
 echo '{"end": {"exitCode": 0}}'
 SH
   printf '#!/usr/bin/env bash\necho ro,relatime\n' >"$e/findmnt" # the rootfs's read-only bind (setup.sh 8e)
+  # the key overlays (lib.sh e26_host_seed, e26_host_unmount): the host's mount table in $RS/e26-mounts
+  printf '#!/usr/bin/env bash\necho "mount $*" >>"%s"\necho "${@: -1}" >>"%s"\n' "$SORD" "$RS/e26-mounts" >"$e/mount"
+  printf '#!/usr/bin/env bash\necho "umount $*" >>"%s"\ngrep -vxF "$1" "%s" >"%s.new"; mv "%s.new" "%s"\n' "$SORD" "$RS/e26-mounts" "$RS/e26-mounts" "$RS/e26-mounts" "$RS/e26-mounts" >"$e/umount"
+  printf '#!/usr/bin/env bash\ngrep -qxF "$2" "%s"\n' "$RS/e26-mounts" >"$e/mountpoint"
+  : >"$RS/e26-mounts"
   cat >"$e/ip" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
@@ -5447,10 +5452,13 @@ test_e26_host_rung() {
     "0/1/0/$RS/e26/shim/--timeout-factor 1.5 --end-session-defer --end-session-rate 50"
   # (the harness's sudo records an rm instead of running it, so the probe's removal is read from its log)
   check "e26 rung: the workspaces are directory copies of the template tree per key (no image); old uppers wiped; the probe's dirs removed" \
-    "$(case "$w" in e15-*) echo keys ;; esac)/$(cat "$RS"/workspaces/e26-host/e15-*-0-0/project/file 2>/dev/null | sort -u)/$(find "$RS/workspaces/e26-host" -name workspace.img | wc -l | tr -d ' ')/$(find "$RS/e26/upper" -mindepth 1 -maxdepth 1 ! -name e26-banner-probe | wc -l | tr -d ' ')/$(grep -cxF "sudo-rm -rf $RS/workspaces/e26-host/e26-banner-probe $RS/e26/upper/e26-banner-probe" "$SORD")" \
+    "$(case "$w" in e15-*) echo keys ;; esac)/$(cat "$RS"/workspaces/e26-host/e15-*-0-0/project/file 2>/dev/null | sort -u)/$(find "$RS/workspaces/e26-host" -name workspace.img | wc -l | tr -d ' ')/$([ -e "$RS/e26/upper/e15-old-0-0" ] && echo old-upper || echo 0)/$(grep -cxF "sudo-rm -rf $RS/workspaces/e26-host/e26-banner-probe $RS/e26/upper/e26-banner-probe" "$SORD")" \
     "keys/seeded/0/0/1"
   check "e26 rung: host-leftover.json is written at the rung's end (no e15-host.slice here: present false)" \
-    "$(cat "$RS/runs/default/e26-host/N1/host-leftover.json" 2>&1)" '{"slice": "e15-host.slice", "present": false, "scopes": 0, "tasks": 0}'
+    "$(cat "$RS/runs/default/e26-host/N1/host-leftover.json" 2>&1)" '{"slice": "e15-host.slice", "present": false, "scopes": 0, "tasks": 0, "exit125": 0}'
+  check "e26 rung: one overlay per key mounted host-wide at the seed (every key and the banner probe's), all unmounted by the rung's end" \
+    "$(grep -c '^mount -t overlay ' "$SORD")/$(grep -c '^umount ' "$SORD")/$(grep -c . "$RS/e26-mounts")" \
+    "$(($(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-*' | wc -l) + 1))/$(($(find "$RS/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-*' | wc -l) + 1))/0"
   check "e26 rung: params.json records the e26-host worker binary and the E24 driver flags" \
     "$([ "$(sparams e26-host worker_bin_sha256)" = "$(e24_sha "$RS/bin/e26-worker")" ] && echo e26-worker)/$(sparams e26-host timeout_factor)/$(sparams e26-host end_session_defer)" \
     "e26-worker/1.5/True"

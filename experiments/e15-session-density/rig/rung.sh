@@ -686,6 +686,7 @@ else
       log "e26-host banner check failed: the rung does not start (exit 4); the driver was not started"
       exit 4
     fi
+    e26_host_unmount "$E26_PROBE_KEY" || die "e26-host: the banner probe's overlay $E26_MERGED/$E26_PROBE_KEY would not unmount"
     sudo -n rm -rf "${E26_HOST_WS_ROOT:?}/$E26_PROBE_KEY" "${E26_UPPER:?}/$E26_PROBE_KEY"
     log "e26-host banner check passed: $(head -1 "$DIR/host-exec.log")"
   fi
@@ -860,9 +861,11 @@ fi
 
 # --- 5. stop the backend, normalise the log --------------------------------------------------
 oom_after=$(oom_count)
-# E26's e26-host: the scopes and tasks still in e15-host.slice (background children of finished Execs), recorded
-# before stop_rung_units kills them (lib.sh e26_host_leftover).
+# E26's e26-host: the scopes and tasks still in e15-host.slice (background children of finished Execs) and the Execs
+# whose setup failed (exit 125), recorded before stop_rung_units kills them (lib.sh e26_host_leftover); then the key
+# overlays are unmounted host-wide (lib.sh e26_host_unmount; a failure is logged, and the next seed refuses).
 [ "$ARM" != e26-host ] || e26_host_leftover "$DIR/host-leftover.json"
+[ "$ARM" != e26-host ] || e26_host_unmount || log "e26-host: WARNING: a key overlay under $E26_MERGED would not unmount (the manifest has it)"
 stop_rung_units
 restore_failed=0
 rung_host_restore || restore_failed=1

@@ -22,7 +22,13 @@ NETNS=$E26R/host-netns.sh
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "  ok: $1"; else echo "  FAIL: $1 (want '$3', got '$2')"; fails=$((fails + 1)); fi; }
 T=$(cd -P "$(mktemp -d)" && pwd)
-trap 'rm -rf "$T"' EXIT
+# the live test's key overlay, if a failed check left it mounted, comes off before the tree is removed
+cleanup() {
+  local m
+  for m in "$T"/live/merged/*; do if mountpoint -q "$m" 2>/dev/null; then umount "$m"; fi; done
+  rm -rf "$T"
+}
+trap cleanup EXIT
 
 # --- lint ---------------------------------------------------------------------------------------
 SC="${SHELLCHECK:-$(command -v shellcheck || true)}"
@@ -43,7 +49,7 @@ check "host-exec.sh: its shebang is /bin/bash (it is named bash and first on PAT
 # --- the wrapper, dry run -------------------------------------------------------------------------
 B=$T/e26
 WSR=$T/workspaces/e26-host
-mkdir -p "$B/rootfs" "$B/upper" "$B/merged"/{tmp,proc,sys,dev} "$WSR/e15-r1-0-0" "$T/guest-ws"
+mkdir -p "$B/rootfs" "$B/upper" "$B/merged/e15-r1-0-0"/{tmp,proc,sys,dev} "$WSR/e15-r1-0-0" "$T/guest-ws"
 HLOG=$T/host-exec.log
 wenv=(E26_BASE="$B" E26_ROOTFS="$B/rootfs" E26_UPPER="$B/upper" E26_MERGED="$B/merged" E26_WS_ROOT="$WSR"
   E26_HOST_LOG="$HLOG")
@@ -57,20 +63,22 @@ drun() {
 : >"$HLOG"
 rc=$(drun "$WSR/e15-r1-0-0" -c 'echo hi | wc -c')
 ws=$(cd "$WSR/e15-r1-0-0" && pwd -P)
-up=$B/upper/e15-r1-0-0
+mk=$B/merged/e15-r1-0-0
 # line N of the dry run
 dl() { sed -n "${1}p" "$T/dry.out"; }
-check "host wrapper: assembles scope, quota, namespaces, overlay, chroot in order (line 1: the command)" \
-  "$rc/$(dl 1 | grep -cF "systemd-run --scope --quiet --slice=e15-host.slice -p CPUQuota=100% -- nsenter --net=/run/netns/e26-host -- unshare -m --fork -- /bin/bash $WRAP --e26-setup $B/rootfs $up/upper $up/work $B/merged $ws /workspace -- ")/$(dl 1 | grep -cE "[ /]chroot $B/merged /bin/bash -c ")" \
+check "host wrapper: assembles scope, quota, namespaces, overlay, chroot in order (line 1: the command; the overlay the key's, bound)" \
+  "$rc/$(dl 1 | grep -cF "systemd-run --scope --quiet --slice=e15-host.slice -p CPUQuota=100% -- nsenter --net=/run/netns/e26-host -- unshare -m --fork -- /bin/bash $WRAP --e26-setup $mk $ws /workspace -- ")/$(dl 1 | grep -cE "[ /]chroot $mk /bin/bash -c ")" \
   "0/1/1"
-# the setup's steps, in order: the private mounts, the overlay, the tmpfs /tmp, ..., the workspace bind, the chroot last
-order=$(awk '/^mount --make-rprivate/ {print "private"} /^mount -t overlay/ {print "overlay"} /^mount -t tmpfs .* [^ ]*\/merged\/tmp$/ {print "tmp"}
-  /^mount --bind .* [^ ]*\/merged\/workspace$/ {print "ws"} /^env -i / && /[ \/]chroot / {print "chroot"}' "$T/dry.out" | tr '\n' ' ')
-check "host wrapper: the setup runs private, overlay, tmpfs /tmp, the workspace bind, then the chroot, last" \
-  "$order/$(tail -1 "$T/dry.out" | grep -c '^env -i .*[ /]chroot ')" "private overlay tmp ws chroot /1"
-check "host wrapper: the overlay is lower = rootfs, upper and work = upper/<session>; the workspace is bound at /workspace" \
-  "$(grep -cxF "mount -t overlay overlay -o lowerdir=$B/rootfs\\,upperdir=$up/upper\\,workdir=$up/work $B/merged" "$T/dry.out")/$(grep -cxF "mount --bind $ws $B/merged/workspace" "$T/dry.out")" \
-  "1/1"
+# the setup's steps, in order: the private mounts, the key's overlay checked mounted and bound, the tmpfs /tmp, ...,
+# the workspace bind, the chroot last
+order=$(awk '/^mount --make-rprivate/ {print "private"} /^mountpoint -q / {print "mounted"} /^mount -t overlay/ {print "overlay"}
+  /^mount --bind [^ ]*\/merged\/e15-r1-0-0 [^ ]*\/merged\/e15-r1-0-0$/ {print "bind"} /^mount -t tmpfs .* [^ ]*\/merged\/e15-r1-0-0\/tmp$/ {print "tmp"}
+  /^mount --bind .* [^ ]*\/merged\/e15-r1-0-0\/workspace$/ {print "ws"} /^env -i / && /[ \/]chroot / {print "chroot"}' "$T/dry.out" | tr '\n' ' ')
+check "host wrapper: the setup runs private, the key's overlay checked mounted and bound (never a new overlay), tmpfs /tmp, the workspace bind, then the chroot, last (review 5106278067)" \
+  "$order/$(tail -1 "$T/dry.out" | grep -c '^env -i .*[ /]chroot ')" "private mounted bind tmp ws chroot /1"
+check "host wrapper: the root is the key's overlay \$E26_MERGED/<key> (mounted at seed time, lib.sh); the workspace is bound at /workspace" \
+  "$(grep -cxF "mountpoint -q $mk" "$T/dry.out")/$(grep -cxF "mount --bind $mk $mk" "$T/dry.out")/$(grep -cxF "mount --bind $ws $mk/workspace" "$T/dry.out")/$(grep -c overlay "$T/dry.out")" \
+  "1/1/1/0"
 check "host wrapper: the command runs with the guest init's environment only (env -i, PATH, HOME=/, the proxy), in /workspace" \
   "$(tail -1 "$T/dry.out" | grep -cF 'env -i HOME=/ TERM=linux PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HTTPS_PROXY=http://127.0.0.1:3128')/$(tail -1 "$T/dry.out" | grep -cF "e26-host /workspace echo\\ hi\\ \\|\\ wc\\ -c")" \
   "1/1"
@@ -142,6 +150,8 @@ shift
 exec "$@"
 S
 printf '#!/bin/bash\nexit 0\n' >"$F/mount"
+# mountpoint -q DIR: the key's overlay is mounted (lib.sh mounts it at seed time), unless FAKE_UNMOUNTED is set
+printf '#!/bin/bash\n[ -z "${FAKE_UNMOUNTED:-}" ]\n' >"$F/mountpoint"
 chmod +x "$F"/*
 cp "$WRAP" "$T/shim/bash"
 chmod 0755 "$T/shim/bash"
@@ -153,7 +163,6 @@ chmod 0755 "$T/shim/bash"
 # wrapper, then block on the pipe's read end until every process of the command has exited. Prints
 # "started/<rc of the wrapper>/eof".
 killtest() {
-  rm -rf "$B/merged" && mkdir -p "$B/merged"/{tmp,proc,sys,dev}
   (cd "$WSR/e15-r1-0-0" && env "${wenv[@]}" E26_GUEST_WS="$T/guest-ws" PATH="$1:$PATH" python3 -I -c '
 import os, signal, subprocess, sys
 r, w = os.pipe()
@@ -171,10 +180,20 @@ check "host wrapper: a killed process group leaves no child (fakes that exec thr
   "$(killtest "$T/shim:$F")" "started/-9/eof"
 check "host wrapper: the kill check ran the wrapper (its start line), not the host's bash; nsenter joined the netns" \
   "$(grep -c "^e26-host start .* ws=$ws pid=" "$HLOG")/$(cat "$T/nsenter.log")" "1/nsenter --net=/run/netns/e26-host -- unshare"
+# the key's overlay not mounted (a rung that did not seed it): the setup refuses, exit 125, nothing run, one exit=125
+# line in the host log for the rung's count (lib.sh e26_host_leftover)
+: >"$HLOG"
+o125=$(cd "$WSR/e15-r1-0-0" && env "${wenv[@]}" E26_GUEST_WS="$T/guest-ws" FAKE_UNMOUNTED=1 PATH="$T/shim:$F:$PATH" bash -c 'echo RAN' 2>"$T/125.err")
+r125=$?
+check "host wrapper: the key's overlay not mounted: exit 125, the command not run, one exit=125 line naming the step" \
+  "$r125/$o125/$(grep -c "^e26-host exit=125 ws=$ws pid=[0-9]* step=mountpoint -q $mk\$" "$HLOG")" "125//1"
 # The live variant: root, Linux, the real systemd-run, unshare and chroot, the netns, and a guest rootfs to chroot into.
 if [ "$(id -u)" = 0 ] && [ -n "${E26_LIVE_ROOTFS:-}" ] && [ -e /run/netns/e26-host ] && command -v systemd-run >/dev/null; then
   B=$T/live
-  mkdir -p "$B/upper" "$B/merged"
+  K=e15-r1-0-0
+  # the key's overlay, mounted host-wide as lib.sh's e26_host_seed mounts it (unmounted below, and by the EXIT trap)
+  mkdir -p "$B/upper/$K/upper" "$B/upper/$K/work" "$B/merged/$K"
+  mount -t overlay overlay -o "lowerdir=$E26_LIVE_ROOTFS,upperdir=$B/upper/$K/upper,workdir=$B/upper/$K/work" "$B/merged/$K"
   wenv=(E26_BASE="$B" E26_ROOTFS="$E26_LIVE_ROOTFS" E26_UPPER="$B/upper" E26_MERGED="$B/merged" E26_WS_ROOT="$WSR"
     E26_HOST_LOG="$HLOG")
   check "host wrapper: a killed process group leaves no child (live: systemd-run --scope, nsenter, unshare, chroot)" \
@@ -188,6 +207,23 @@ if [ "$(id -u)" = 0 ] && [ -n "${E26_LIVE_ROOTFS:-}" ] && [ -e /run/netns/e26-ho
     "$(awk '{print $1}' <<<"$links" | tr '\n' ' ')/$(grep -c '^lo .*UP' <<<"$links")" "lo /1"
   check "host wrapper (live): /run/netns/e26-host still carries exactly one mount after the Execs" \
     "$mounts0/$(findmnt -n /run/netns/e26-host | wc -l | tr -d ' ')" "1/1"
+  # review 5106278067: two Execs of one key that overlap both run, on the one overlay. The first writes /e26-a, says it
+  # is up (a FIFO in the workspace), and holds until the second has written /e26-b and read /e26-a; then it reads
+  # /e26-b. Each blocks on the other's event, never on a clock.
+  mkfifo "$WSR/$K/ready" "$WSR/$K/go"
+  (cd "$WSR/$K" && env "${wenv[@]}" PATH="$T/shim:$PATH" bash -c \
+    'echo a >/e26-a && echo up >/workspace/ready && read -r _ </workspace/go && cat /e26-b' >"$T/ov1.out" 2>&1
+  echo $? >"$T/ov1.rc") &
+  ov1=$!
+  read -r _ <"$WSR/$K/ready" # the first Exec is inside its root, its namespace live
+  ov2=$(cd "$WSR/$K" && env "${wenv[@]}" PATH="$T/shim:$PATH" bash -c 'echo b >/e26-b && cat /e26-a' 2>&1)
+  ov2rc=$?
+  echo go >"$WSR/$K/go"
+  wait "$ov1"
+  check "host wrapper (live): two overlapping Execs of one key both succeed, sharing its one overlay" \
+    "$ov2rc/$ov2/$(cat "$T/ov1.rc")/$(cat "$T/ov1.out")/$(grep -c '^e26-host exit=125 ' "$HLOG")" "0/a/0/b/0"
+  rm -f "$WSR/$K/ready" "$WSR/$K/go"
+  umount "$B/merged/$K"
 else
   echo "  skip: host wrapper: a killed process group leaves no child (live; needs root, E26_LIVE_ROOTFS and netns e26-host)"
 fi
@@ -349,15 +385,58 @@ CP=$T/cppath
 mkdir -p "$CP"
 printf '#!/usr/bin/env bash\nargs=(); for a; do case "$a" in --reflink=*) ;; *) args+=("$a") ;; esac; done\nexec /bin/cp "${args[@]}"\n' >"$CP/cp"
 printf '#!/usr/bin/env bash\n[ "$1" = -n ] && shift\nexec "$@"\n' >"$CP/sudo"
+# mount, umount, mountpoint: the host's mount table in $T/ovl.state (one mount point per line), every mount and umount
+# in $T/ovl.log; FAKE_UMOUNT_FAIL=1: umount fails
+cat >"$CP/mount" <<S
+#!/usr/bin/env bash
+echo "mount \$*" >>"$T/ovl.log"
+echo "\${@: -1}" >>"$T/ovl.state"
+S
+cat >"$CP/umount" <<S
+#!/usr/bin/env bash
+echo "umount \$*" >>"$T/ovl.log"
+[ -z "\${FAKE_UMOUNT_FAIL:-}" ] || exit 1
+grep -vxF "\$1" "$T/ovl.state" >"$T/ovl.state.new"
+mv "$T/ovl.state.new" "$T/ovl.state"
+S
+cat >"$CP/mountpoint" <<S
+#!/usr/bin/env bash
+grep -qxF "\$2" "$T/ovl.state"
+S
 chmod +x "$CP"/*
+: >"$T/ovl.state"
+: >"$T/ovl.log"
 TPL=$R/e26/template-ws/template
-mkdir -p "$TPL/project/src" "$R/e26/upper/e15-old-0-0/upper" "$R/workspaces/e26-host/e15-old-0-0"
+mkdir -p "$TPL/project/src" "$R/e26/upper/e15-old-0-0/upper" "$R/workspaces/e26-host/e15-old-0-0" "$R/e26/merged/e15-old-0-0"
+echo "$R/e26/merged/e15-old-0-0" >"$T/ovl.state" # an earlier rung's overlay, still mounted
 echo data >"$TPL/project/src/a.py"
 echo ok >"$TPL/README"
+: >"$T/lib-m.md"
 lsh 'e15_point default; e26_host_seed "$(e26_template_ws)" r2 2 3' E26=1 PATH="$CP:$PATH" >"$T/seed.out"
 check "lib.sh: e26_host_seed copies the template tree per key (N=2, K=3: six e15-r2-s-q), wipes earlier uppers and workspaces" \
-  "$?/$(find "$R/workspaces/e26-host" -mindepth 1 -maxdepth 1 | sed 's#.*/##' | sort | tr '\n' ' ')/$(cat "$R/workspaces/e26-host/e15-r2-1-2/project/src/a.py")/$(find "$R/e26/upper" -mindepth 1 | wc -l | tr -d ' ')" \
+  "$?/$(find "$R/workspaces/e26-host" -mindepth 1 -maxdepth 1 | sed 's#.*/##' | sort | tr '\n' ' ')/$(cat "$R/workspaces/e26-host/e15-r2-1-2/project/src/a.py")/$(find "$R/e26/upper" -mindepth 1 -maxdepth 1 ! -name 'e15-r2-*' ! -name e26-banner-probe | wc -l | tr -d ' ')" \
   "0/e15-r2-0-0 e15-r2-0-1 e15-r2-0-2 e15-r2-1-0 e15-r2-1-1 e15-r2-1-2 /data/0"
+check "lib.sh: e26_host_seed mounts one overlay per key host-wide (six keys and the banner probe's), each on its own upper and work (review 5106278067)" \
+  "$(grep -c '^mount -t overlay ' "$T/ovl.log")/$(sort "$T/ovl.state" | sed "s#^$R/e26/merged/##" | tr '\n' ' ')/$(grep -cxF "mount -t overlay overlay -o lowerdir=$R/e26/rootfs,upperdir=$R/e26/upper/e15-r2-1-2/upper,workdir=$R/e26/upper/e15-r2-1-2/work $R/e26/merged/e15-r2-1-2" "$T/ovl.log")" \
+  "7/e15-r2-0-0 e15-r2-0-1 e15-r2-0-2 e15-r2-1-0 e15-r2-1-1 e15-r2-1-2 e26-banner-probe /1"
+check "lib.sh: e26_host_seed unmounts an earlier rung's overlay first, and records the mounts in the manifest with their undo, before them" \
+  "$(head -1 "$T/ovl.log")/$(grep -c "e26-host: 7 key overlays mounted host-wide at $R/e26/merged/<key> .* | UNDO: for d in $R/e26/merged/\*; do mountpoint -q \\\$d && umount \\\$d; done" "$T/lib-m.md")" \
+  "umount $R/e26/merged/e15-old-0-0/1"
+lsh 'e26_host_unmount e26-banner-probe' E26=1 PATH="$CP:$PATH" >/dev/null
+check "lib.sh: e26_host_unmount KEY unmounts that key's overlay only (the banner probe's), one manifest note" \
+  "$?/$(grep -c . "$T/ovl.state")/$(grep -c "$R/e26/merged/e26-banner-probe" "$T/ovl.state")/$(grep -c "e26-host: 1 key overlay(s) unmounted from $R/e26/merged (e26-banner-probe)" "$T/lib-m.md")" "0/6/0/1"
+lsh 'e26_host_unmount' E26=1 PATH="$CP:$PATH" >/dev/null
+check "lib.sh: e26_host_unmount unmounts every key's overlay at the rung's end, one manifest note" \
+  "$?/$(grep -c . "$T/ovl.state")/$(grep -c "e26-host: 6 key overlay(s) unmounted from $R/e26/merged\$" "$T/lib-m.md")" "0/0/1"
+echo "$R/e26/merged/e15-r2-0-0" >"$T/ovl.state"
+lsh 'e26_host_unmount' E26=1 PATH="$CP:$PATH" FAKE_UMOUNT_FAIL=1 >/dev/null
+check "lib.sh: e26_host_unmount returns 1 when an unmount fails, and says so in the manifest" \
+  "$?/$(grep -c 'an unmount FAILED' "$T/lib-m.md")" "1/1"
+lsh 'e15_point default; e26_host_seed "$(e26_template_ws)" r3 1 1' E26=1 PATH="$CP:$PATH" FAKE_UMOUNT_FAIL=1 >"$T/seed.out"
+check "lib.sh: e26_host_seed refuses while an overlay stays mounted (umount fails): nothing removed, nothing mounted" \
+  "$?/$(grep -c 'is still mounted' "$T/seed.out")/$(find "$R/workspaces/e26-host" -mindepth 1 -maxdepth 1 -name 'e15-r2-*' | wc -l | tr -d ' ')/$(grep -c . "$T/ovl.state")" \
+  "1/1/6/1"
+rm -f "$T/ovl.state"
 lsh 'e26_host_seed "$E26_TEMPLATE_WS/none" r3 1 1' E26=1 PATH="$CP:$PATH" >"$T/seed.out"
 check "lib.sh: e26_host_seed without a template tree dies, naming setup.sh" "$?/$(grep -c 'no template tree .*run E26=1 setup.sh' "$T/seed.out")" "1/1"
 
@@ -395,12 +474,17 @@ printf '101\n102\n' >"$HC/run-a.scope/cgroup.procs"
 : >"$HC/run-b.scope/cgroup.procs"
 printf '201\n' >"$HC/run-b.scope/sub/cgroup.procs"
 : >"$HC/cgroup.procs"
-lsh "e26_host_leftover '$T/left.json' '$HC'; e26_host_leftover '$T/left0.json' '$T/cg/none'" E26=1 >/dev/null
-check "lib.sh: e26_host_leftover records the scopes and tasks still in e15-host.slice (and an absent slice as none)" \
-  "$(cat "$T/left.json")/$(cat "$T/left0.json")" \
-  '{"slice": "e15-host.slice", "present": true, "scopes": 2, "tasks": 3}/{"slice": "e15-host.slice", "present": false, "scopes": 0, "tasks": 0}'
-check "rung.sh: an e26-host rung writes host-leftover.json before its final stop_rung_units" \
-  "$(grep -B1 -A1 '\[ "\$ARM" != e26-host \] || e26_host_leftover "\$DIR/host-leftover.json"' "$RIG/rung.sh" | tail -1)" "stop_rung_units"
+mkdir -p "$T/lrung"
+printf 'e26-host start root=/r slice=e15-host.slice quota=100%% netns=e26-host ws=/w/a pid=1\ne26-host exit=125 ws=/w/a pid=2 step=mountpoint -q /m/a\ne26-host exit=125 ws=/w/b pid=3 step=mount --bind /m/b /m/b\n' >"$T/lrung/host-exec.log"
+lsh "e26_host_leftover '$T/lrung/left.json' '$HC'; e26_host_leftover '$T/cg/left0.json' '$T/cg/none'" E26=1 >/dev/null
+check "lib.sh: e26_host_leftover records the scopes and tasks still in e15-host.slice, and the wrapper's exit 125s from the rung's host-exec.log (an absent slice and log as none)" \
+  "$(cat "$T/lrung/left.json")/$(cat "$T/cg/left0.json")" \
+  '{"slice": "e15-host.slice", "present": true, "scopes": 2, "tasks": 3, "exit125": 2}/{"slice": "e15-host.slice", "present": false, "scopes": 0, "tasks": 0, "exit125": 0}'
+check "rung.sh: an e26-host rung writes host-leftover.json, then unmounts the key overlays, before its final stop_rung_units" \
+  "$(grep -A2 '\[ "\$ARM" != e26-host \] || e26_host_leftover "\$DIR/host-leftover.json"' "$RIG/rung.sh" | tail -2 | cut -c1-45 | tr '\n' ';')" \
+  '[ "$ARM" != e26-host ] || e26_host_unmount ||;stop_rung_units;'
+check "rung.sh: the banner probe's overlay is unmounted before its workspace and upper are removed" \
+  "$(grep -A1 'e26_host_unmount "\$E26_PROBE_KEY"' "$RIG/rung.sh" | tail -1 | grep -c 'sudo -n rm -rf "${E26_HOST_WS_ROOT:?}/$E26_PROBE_KEY"')" "1"
 check "lib.sh: stop_rung_units stops e15-host.slice under E26=1 only" \
   "$(grep -c 'stop_e15_unit "$E26_HOST_SLICE"' "$RIG/lib.sh")/$(grep -A6 '^stop_rung_units()' "$RIG/lib.sh" | grep -c '"${E26:-}" != 1 ] || stop_e15_unit "$E26_HOST_SLICE"')" "1/1"
 

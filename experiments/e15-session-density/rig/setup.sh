@@ -517,8 +517,8 @@ fi
 #     cannot run.
 #   - each template the e26-host points run, its image's tree extracted the same way into $E26_TEMPLATE_WS/<stamp>
 #     (e26_template_ws), stamp e26-<stamp> = the image's sha256: rung.sh copies it per key (e26_host_seed).
-#   - the wrapper, host-exec.sh, installed as $E26_SHIM_DIR/bash (0755, root's); the overlay's mount point and the
-#     upper layers' directory.
+#   - the wrapper, host-exec.sh, installed as $E26_SHIM_DIR/bash (0755, root's); the directory of the per-key overlays'
+#     mount points ($E26_MERGED/<key>, mounted by rung.sh's seed) and the upper layers' directory.
 #   - the netns e26-host (host-netns.sh up: loopback only; its own manifest line, UNDO host-netns.sh down).
 # Built files are PURGE lines (teardown.sh --purge); the netns is an UNDO line. With E26 unset nothing here runs.
 if [ "$METAL" = 1 ] && [ "${E26:-}" = 1 ]; then
