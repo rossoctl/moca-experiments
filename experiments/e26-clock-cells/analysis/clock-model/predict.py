@@ -204,6 +204,11 @@ PENDING = {"X1-smt-off": "extension (the sharing term at 48 logical CPUs), seale
            "E28": "extension (E28's platform inputs), sealed before E28's first rung"}
 
 
+# Minor 5 of the final review: the base file's H cell is the H extension's starting point, not what H is scored on
+H_ROLE = ("the H extension's starting point (ruling R26): H is scored from M.extensions.H, its own file sealed at "
+          "full_sealed, not from this cell")
+
+
 def _brief(p):
     return {k: p[k] for k in ("n_star", "censored", "n_mem", "n_max", "range", "below_ladder", "label")} | {
         "planned_how": p["planned"]["how"]}
@@ -235,6 +240,8 @@ def main(argv=None):
            "params": {k: params[k] for k in ("form", "cores", "occupancy", "clock", "sharing")},
            "limit": LIMIT, "cells": run_cells(params, E26_CELLS, cache), "pending": PENDING,
            "in_sample_e24": run_cells(params, E24_CELLS, cache)}
+    for x in out["cells"]["H"].values():
+        x["role"] = H_ROLE
     with open(a.out, "w") as f:
         json.dump(out, f, indent=1)
         f.write("\n")

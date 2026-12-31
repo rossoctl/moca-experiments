@@ -23,11 +23,14 @@ it does not read fail (§6.5: 320 and 1280). The other parts climb on seed 1 fro
 gets seeds 2 and 3 before the climb goes on; at the first fail, or at the ladder's top, the highest hold below it
 (the range's bottom) gets seeds 2 and 3, after which the next action is computed again on the new reading. A start
 rung that fails with no hold below it steps down one rung, seed 1 (E24's chainlib.plan, E16's step-down rule), unless
-it is the ladder's first. An unread rung (no long call, a call without trace) halts.
+it is the ladder's first. When the rungs below the first fail all read within noise on 3 seeds and none holds, the
+climb steps down one rung below the start, seed 1, once; if still no rung holds, it stops with the reason (the range's
+lo is None). An unread rung (no long call, a call without trace) halts.
 
 Age check (SPEC §6.1, in place of E24's footprint-drift repeat for warm-ups of 3600 s and more): on an e24-resident
-rung with params.json's warmup_s >= AGE_MIN_WARMUP_S, the median live-VM age in each third of the window must change
-by less than AGE_MAX_CHANGE from the first third to the last. An invalid seed run is re-run once at double the warm-up
+or e24-lease rung (AGE_ARMS, ruling R12: lease VMs persist too) with params.json's warmup_s >= AGE_MIN_WARMUP_S, the
+median live-VM age in each third of the window must change by less than AGE_MAX_CHANGE from the first third to the
+last. An invalid seed run is re-run once at double the warm-up
 (-w2), which then counts in its place if its own check passes; a second failure halts.
 
 Footprint-drift repeat (E24 SPEC §4.1, E15 SPEC §5.7; for warm-ups below AGE_MIN_WARMUP_S, i.e. 1200 s): E15's
@@ -222,7 +225,7 @@ def next_action(readings, ladder, start, part=None):
     lo = min([ladder.index(n) for n in readings if n in ladder and readings[n].get("seeds")] + [ladder.index(start)])
     if part == "T":
         return _next_t(readings, ladder, lo, seeds)
-    bottom = None
+    bottom, first_fail = None, None
     for i in range(lo, len(ladder)):
         n = ladder[i]
         got = readings.get(n)
@@ -237,11 +240,23 @@ def next_action(readings, ladder, start, part=None):
         elif v == FAIL:
             if bottom is None and i > 0 and i == lo:
                 return _more(ladder[i - 1], None, seeds)
+            first_fail = i
             break
         else:
             return _halt(n, None, "rung reads %s" % v)
     if bottom is not None and len(readings[bottom]["seeds"]) < MAX_SEEDS:
         return _more(bottom, readings[bottom], seeds)
+    if bottom is None and first_fail is not None:
+        # the rungs below the first fail all read within noise on 3 seeds, none holds: one step down below the
+        # start, seed 1, once; then stop (ladder_range's lo None), with the reason
+        noise = "%s read%s within noise on %d seeds" % (
+            " ".join(str(n) for n in ladder[lo:first_fail]), "s" if first_fail - lo == 1 else "", MAX_SEEDS)
+        start_i = ladder.index(start)
+        if lo == start_i and lo > 0:
+            return _more(ladder[lo - 1], None, seeds)
+        return _stop("no rung holds below the first fail %d (%s; %s): the range has no bottom" % (
+            ladder[first_fail], noise, "stepped down once below the start" if lo < start_i
+            else "the start is the ladder's first rung"))
     return _stop("decided")
 
 

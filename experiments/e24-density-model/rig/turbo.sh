@@ -23,6 +23,9 @@
 # The manifest is E15's (lib.sh: E15_MANIFEST, default ~/e15-manifest.md), in its line format; E24_MANIFEST overrides.
 # E24_STATE_DIR defaults to the manifest's directory. E24_SYS and E24_PROC replace /sys and /proc (tests). A write uses
 # sudo -n only when its target is not writable. Never reboots, never calls systemctl.
+# offline() and the offline-policy skips in pin and unpin are an E26-sanctioned E24 edit (experiments/e26-clock-cells
+# PLAN Task 6, for X1's SMT-off pin). With every CPU online, as in all of E24's runs, offline() is false for
+# every policy, so pin, unpin and status do exactly what they did before (E24's rig tests pass unchanged).
 set -euo pipefail
 USAGE="usage: turbo.sh status|off|on|pin KHZ|unpin"
 VERB=${1:-}

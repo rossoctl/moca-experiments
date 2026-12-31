@@ -113,7 +113,8 @@
     "label": "none",
     "planned_how": [
      "exact"
-    ]
+    ],
+    "role": "the H extension's starting point (ruling R26): H is scored from M.extensions.H, its own file sealed at full_sealed, not from this cell"
    }
   }
  },

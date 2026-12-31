@@ -91,9 +91,34 @@ def test_fit_clock_uses_the_planned_inputs():
     rows = synthetic_rows()
     for k, r in enumerate(rows):
         r["calls_per_s"] = 1.7 * r["planned_calls_s"] + 3.0 + (k % 4) if "planned_calls_s" in r else 5.0
+    # Minor 9 of the final review: the measured active cores differ from the occupancy submodel's prediction too, by
+    # a residual orthogonal to its inputs (so a and b are still recovered); the clock fit must not read them
+    abc = [r for r in rows if "planned_busy" in r]
+    e = _orthogonal_residual([[r["planned_busy"], r["planned_calls_s"]] for r in abc], scale=2.5)
+    for r, x in zip(abc, e):
+        r["core_occ_lo"] += x / CORES
+        r["core_occ_hi"] += x / CORES
+    assert max(abs(x) for x in e) > 1.0  # measured active cores off the prediction by more than a core somewhere
     p = F.fit(rows)
+    assert p["occupancy"]["a"] == pytest.approx(TRUE["a"], rel=1e-6) and p["occupancy"]["b"] == pytest.approx(
+        TRUE["b"], rel=1e-6, abs=1e-9)
     for k in ("f1", "c", "d"):
         assert p["clock"][k] == pytest.approx(TRUE[k], rel=0.01), k
+
+
+def _orthogonal_residual(A, scale):
+    """A vector orthogonal to A's two columns (v less its least-squares projection on them), at most scale."""
+    v = [(-1.0) ** k * (1 + k % 3) for k in range(len(A))]
+    s11 = sum(x[0] * x[0] for x in A)
+    s12 = sum(x[0] * x[1] for x in A)
+    s22 = sum(x[1] * x[1] for x in A)
+    t1 = sum(x[0] * y for x, y in zip(A, v))
+    t2 = sum(x[1] * y for x, y in zip(A, v))
+    det = s11 * s22 - s12 * s12
+    c1, c2 = (s22 * t1 - s12 * t2) / det, (s11 * t2 - s12 * t1) / det
+    e = [y - c1 * x[0] - c2 * x[1] for x, y in zip(A, v)]
+    m = max(abs(x) for x in e)
+    return [scale * x / m for x in e]
 
 
 def test_hinge_needs_two_distinct_occupancies():
@@ -286,3 +311,14 @@ def test_in_sample_report_on_e24():
     lo, hi = out["range"]
     assert lo in AB and hi in AB and lo <= hi
     assert set(out) >= {"n_star", "range", "label", "n_mem"}
+
+
+def test_h_cell_is_marked_as_the_h_extensions_starting_point():
+    """Final review Minor 5: M's base file carries cells.H, but H is scored from its own extension file (ruling R26);
+    the base file's H cell says it is that extension's starting point."""
+    with open(os.path.join(HERE, "predictions-M.json")) as f:
+        m = json.load(f)
+    for arm, x in m["cells"]["H"].items():
+        assert "starting point" in x.get("role", "") and "extension" in x["role"], (arm, x)
+    assert not any("role" in x for c in ("D", "Cp") for x in m["cells"][c].values())
+    assert P.H_ROLE == m["cells"]["H"]["host"]["role"]

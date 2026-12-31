@@ -111,6 +111,28 @@ def test_start_rung_failing_steps_down():
     assert stop["do"] == "stop"  # the ladder's first rung fails: below the ladder
 
 
+def test_noise_then_fail_with_no_hold_steps_down_once():
+    """Final review Minor 4: the lowest run rung reads within noise on 3 seeds and the next fail, no hold: one step
+    down below the start, seed 1; then, still no hold, a stop with lo None and the reason."""
+    rd = {1024: r("within noise", 1, 2, 3), 1280: r("fail", 1)}
+    assert V.next_action(rd, CP, 1024) == {"do": "rung", "n": 768, "seed": 1}
+    rd[768] = r("hold", 1)  # the step-down holds: it is the bottom, and gets seeds 2 and 3
+    assert V.next_action(rd, CP, 1024) == {"do": "seed", "n": 768, "seed": 2}
+    rd[768] = r("within noise", 1, 2, 3)  # still no hold: stop once, never a second step down
+    stop = V.next_action(rd, CP, 1024)
+    assert stop["do"] == "stop" and "no rung holds" in stop["why"] and "once" in stop["why"], stop
+    assert V.ladder_range({n: x["reading"] for n, x in rd.items()})["lo"] is None
+    # once only: from a start higher up, the stepped-down rung reads within noise too: a stop, not a second step
+    rd = {1280: r("within noise", 1, 2, 3), 1536: r("fail", 1)}
+    assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 1024, "seed": 1}
+    rd[1024] = r("within noise", 1, 2, 3)
+    stop = V.next_action(rd, CP, 1280)
+    assert stop["do"] == "stop" and "stepped down once" in stop["why"], stop
+    # the start is the ladder's first rung: nothing to step down to
+    stop = V.next_action({768: r("within noise", 1, 2, 3), 1024: r("fail", 1)}, CP, 768)
+    assert stop["do"] == "stop" and "no rung holds" in stop["why"] and "first rung" in stop["why"], stop
+
+
 def test_unread_rung_halts():
     out = V.next_action({768: r("unread", 1)}, CP, 768)
     assert out["do"] == "halt" and out["n"] == 768
