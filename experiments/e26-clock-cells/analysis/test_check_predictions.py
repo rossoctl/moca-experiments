@@ -254,11 +254,11 @@ def test_checker_refuses_unsealed_part_scoring(meas, m_pred):
     p = template()
     for unit in C.UNITS:
         with pytest.raises(C.Unsealed):
-            C.score_part(p, meas, unit, m_pred)
-    card = C.scorecard(p, meas, m_pred, base=E26)
+            C.score_part(p, meas, unit)
+    card = C.scorecard(p, meas, base=E26)
     assert all(card[u] == {"unsealed": C.SEAL_OF[u]} for u in C.UNITS), card
     p = filled(("m_sealed", "full_sealed"))
-    card = C.scorecard(p, meas, m_pred, base=E26)
+    card = C.scorecard(p, meas, base=E26)
     for u in C.UNITS:
         if C.SEAL_OF[u] in ("m_sealed", "full_sealed"):
             assert "unsealed" not in card[u], u
@@ -269,7 +269,7 @@ def test_checker_refuses_unsealed_part_scoring(meas, m_pred):
     assert cells <= {"H", "X1off"}, card["M"]["rows"]
     # an invalid file scores nothing
     p["cells"]["H"]["e26-host"]["label"] = "disk"
-    card = C.scorecard(p, meas, m_pred, base=E26)
+    card = C.scorecard(p, meas, base=E26)
     assert all("invalid" in card[u] for u in C.UNITS)
 
 
@@ -278,7 +278,7 @@ def _dirs(point, arm, tag, n, seeds):
 
 
 def test_t1_equivalence_scored_per_pair(meas, m_pred):
-    t1 = C.score_part(filled(), meas, "T1", m_pred)
+    t1 = C.score_part(filled(), meas, "T1")
     pairs = [(r["n"], r["a"], r["b"]) for r in t1["pairs"]]
     assert pairs == [(n, a, b) for n in (192, 256) for a, b in C.PAIRS]
     for r in t1["pairs"]:
@@ -291,15 +291,15 @@ def test_t1_equivalence_scored_per_pair(meas, m_pred):
     assert got[(256, "e24-sbx", "e24-lease")] == cluster.B_AHEAD
     assert got[(256, "e24-resident", "e24-lease")] == cluster.EQUIVALENT
     assert t1["outcome"] == "fails"
-    t2 = C.score_part(filled(), meas, "T2", m_pred)
+    t2 = C.score_part(filled(), meas, "T2")
     assert len(t2["pairs"]) == 6 and t2["outcome"] == "holds"
     # an inconclusive pair with none ahead: inconclusive, not a tie and not a failure
     m2 = copy.deepcopy(meas)
     for r in m2["T_eq"]["C"][1024]:
         r["reading"] = cluster.INCONCLUSIVE
-    assert C.score_part(filled(), m2, "T2", m_pred)["outcome"] == "inconclusive"
+    assert C.score_part(filled(), m2, "T2")["outcome"] == "inconclusive"
     del m2["T_eq"]["C"][768]
-    assert C.score_part(filled(), m2, "T2", m_pred)["outcome"] == "not tested"
+    assert C.score_part(filled(), m2, "T2")["outcome"] == "not tested"
 
 
 def test_t3_widened_by_one_ladder_step(meas, m_pred):
@@ -308,22 +308,22 @@ def test_t3_widened_by_one_ladder_step(meas, m_pred):
     assert C.widen([201, None], lad) == [137, None]  # an open bound stays open
     assert C.widen([100, 330], lad) == [68, 394]  # beyond the ladder: the end segments' widths (32, 64)
     assert C.widen([192, 256], lad) == [160, 320]  # at a rung: lo moves by the segment below, hi by the one above
-    t3 = C.score_part(filled(), meas, "T3A", m_pred)
+    t3 = C.score_part(filled(), meas, "T3A")
     by = {r["arm"]: r for r in t3["arms"]}
     assert by["e24-sbx"]["window"] == [129, 306] and by["e24-sbx"]["inside"] is True
     assert t3["outcome"] == "holds"
     m2 = copy.deepcopy(meas)
     m2["ladders"]["TA"]["e24-sbx"]["n_star"] = {"n": 310.0, "lo": 300, "hi": 320, "censored": None}
-    assert C.score_part(filled(), m2, "T3A", m_pred)["outcome"] == "fails"
+    assert C.score_part(filled(), m2, "T3A")["outcome"] == "fails"
     m2["ladders"]["TA"]["e24-sbx"]["n_star"] = {"n": None, "lo": None, "hi": None, "censored": ">="}
-    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A", m_pred)["arms"]}["e24-sbx"]
+    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A")["arms"]}["e24-sbx"]
     assert r["inside"] is None  # >= 256 (its highest rung run): inside [129, 306] or above it, undecided
-    assert C.score_part(filled(), m2, "T3A", m_pred)["outcome"] == "not decided"
+    assert C.score_part(filled(), m2, "T3A")["outcome"] == "not decided"
     m2["ladders"]["TA"]["e24-sbx"]["n_star"] = {"n": None, "lo": None, "hi": None, "censored": "<"}
-    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A", m_pred)["arms"]}["e24-sbx"]
+    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A")["arms"]}["e24-sbx"]
     assert r["inside"] is None  # < 160: inside [129, 306] or below it
     m2["ladders"]["TA"]["e24-resident"]["n_star"] = {"n": None, "lo": None, "hi": None, "censored": ">="}
-    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A", m_pred)["arms"]}["e24-resident"]
+    r = {x["arm"]: x for x in C.score_part(filled(), m2, "T3A")["arms"]}["e24-resident"]
     assert r["inside"] is True  # >= 320 inside [137, open)
 
 
@@ -334,7 +334,7 @@ def test_h_readings_mixed_case(meas, m_pred):
     m2["ladders"]["TA"]["e24-resident"]["n_star"] = ns(283.0, 270.0, 295.0)  # overlaps: H1
     m2["ladders"]["TA"]["e24-sbx"]["n_star"] = ns(237.0, 230.0, 245.0)  # below, disjoint: H2
     m2["ladders"]["TA"]["e24-lease"]["n_star"] = ns(274.0, 250.0, 300.0)  # overlaps: H1
-    h = C.score_part(filled(), m2, "H", m_pred)
+    h = C.score_part(filled(), m2, "H")
     by = {r["arm"]: r for r in h["pairs"]}
     assert [by[a]["reading"] for a in C.ARMS3] == ["H1", "H2", "H1"]
     assert h["outcome"] == "mixed"
@@ -343,37 +343,37 @@ def test_h_readings_mixed_case(meas, m_pred):
     assert [by[a]["score"] for a in C.ARMS3] == ["in", "in", "in"]  # predicted H1, H2, H1
     assert "mde" not in h or h["mde"] is None  # the bound is the result only when H1 holds for every arm
     m2["ladders"]["TA"]["e24-sbx"]["n_star"] = ns(320.0, 316.0, 330.0)  # host below: H3
-    h = C.score_part(filled(), m2, "H", m_pred)
+    h = C.score_part(filled(), m2, "H")
     assert {r["arm"]: r["reading"] for r in h["pairs"]}["e24-sbx"] == "H3"
     assert {r["arm"]: r["score"] for r in h["pairs"]}["e24-sbx"] == "out"
     for a in C.ARMS3:
         m2["ladders"]["TA"][a]["n_star"] = ns(300.0, 280.0, 320.0)
-    h = C.score_part(filled(), m2, "H", m_pred)
+    h = C.score_part(filled(), m2, "H")
     assert h["outcome"] == "H1" and "15–20%" in h["mde"]
     m2["ladders"]["TA"]["e24-lease"]["n_star"] = ns(300.0, None, None)  # no interval
-    h = C.score_part(filled(), m2, "H", m_pred)
+    h = C.score_part(filled(), m2, "H")
     assert {r["arm"]: r["reading"] for r in h["pairs"]}["e24-lease"] == "not read"
     # the fixture end to end: every pair read from the measured intervals
-    h = C.score_part(filled(), meas, "H", m_pred)
+    h = C.score_part(filled(), meas, "H")
     assert all(r["reading"] in ("H1", "H2", "H3") for r in h["pairs"]), h
 
 
 def test_x1_predictions(meas, m_pred):
-    x = C.score_part(filled(), meas, "X1", m_pred)
+    x = C.score_part(filled(), meas, "X1")
     assert x["X1a"]["outcome"] == "holds"  # 1.08 vs 1.16
     assert x["X1b"]["outcome"] == "holds" and x["X1b"]["psi_p95"] == pytest.approx(1.5)
     assert x["falsify"]["outcome"] == "not falsified"
     m2 = copy.deepcopy(meas)
     m2["fixed"]["X1off"]["e24-resident"][448]["p95"] = 1.17  # above SMT on's 1.16
-    x = C.score_part(filled(), m2, "X1", m_pred)
+    x = C.score_part(filled(), m2, "X1")
     assert x["X1a"]["outcome"] == "fails"
     assert x["falsify"]["outcome"] == "falsified"  # LLC 2.0e6 vs 2.1e6, DRAM 1100 vs 1150: within 10%
     m2["fixed"]["X1off"]["e24-resident"][448]["llc_misses_per_s"] = 3.0e6
-    assert C.score_part(filled(), m2, "X1", m_pred)["falsify"]["outcome"] == "cache sharing named"
+    assert C.score_part(filled(), m2, "X1")["falsify"]["outcome"] == "cache sharing named"
 
 
 def test_x2_unscored_when_manipulation_fails(meas, m_pred):
-    x = C.score_part(filled(), meas, "X2", m_pred)
+    x = C.score_part(filled(), meas, "X2")
     assert x["manipulation"]["deep"]["pass"] is True
     assert x["manipulation"]["shallow"]["pass"] is False  # the fixture's shallow keeps C6 at 30%
     for k in ("X2a", "X2b"):
@@ -383,21 +383,21 @@ def test_x2_unscored_when_manipulation_fails(meas, m_pred):
     assert x["falsify"] is None  # no X2a reading: nothing falsified
     m2 = copy.deepcopy(meas)
     m2["x2"]["manip"]["deep"]["pass"] = False
-    x = C.score_part(filled(), m2, "X2", m_pred)
+    x = C.score_part(filled(), m2, "X2")
     assert all(x[k]["outcome"] == "not scored" for k in ("X2a", "X2b", "X2c"))
     m2 = copy.deepcopy(meas)
     m2["x2"]["manip"]["shallow"]["pass"] = True
-    x = C.score_part(filled(), m2, "X2", m_pred)
+    x = C.score_part(filled(), m2, "X2")
     assert x["X2a"]["outcome"] == "holds" and x["X2b"]["outcome"] == "holds"  # 3400 > 3300 > 3250; 1.20 < 1.27 < 1.33
     for arm in ("e24-sbx", "e24-resident"):
         m2["fixed"]["X2shallow"][arm][1024]["busy_mhz"] = 3290.0  # 10 MHz below base: not more than 30
-    x = C.score_part(filled(), m2, "X2", m_pred)
+    x = C.score_part(filled(), m2, "X2")
     assert x["X2a"]["outcome"] == "fails" and x["falsify"] == "the C-state explanation is falsified"
 
 
 def test_m_not_scored_on_T_X2base_X1baseline(meas, m_pred):
     assert set(m_pred["cells"]) >= {"T", "X2base", "X1on"}  # the mini M predicts them; the checker must not score them
-    card = C.scorecard(filled(), meas, m_pred, base=E26)
+    card = C.scorecard(filled(), meas, base=E26)
     rows = card["M"]["rows"]
     assert {r["cell"] for r in rows} == {"D", "Cp", "H", "X1off"}
     assert not any(r["cell"] in ("T", "TA", "TC", "X2base", "X1on") for r in rows)
@@ -413,7 +413,7 @@ def test_m_not_scored_on_T_X2base_X1baseline(meas, m_pred):
 
 
 def test_hand_written_cells_and_q1(meas, m_pred):
-    d = C.score_part(filled(), meas, "D", m_pred)
+    d = C.score_part(filled(), meas, "D")
     by = {r["arm"]: r for r in d["arms"]}
     assert by["e24-resident"]["measured"]["range"] == {"lo": 384, "hi": 384, "labelled": 448}
     assert by["e24-resident"]["range_score"] == {"in": True, "steps": 0}
@@ -430,7 +430,7 @@ def test_hand_written_cells_and_q1(meas, m_pred):
         "in": True, "steps": 0}
     assert by["e24-resident"]["n_star_diff"] == pytest.approx(
         by["e24-resident"]["measured"]["n_star"]["n"] - 420.0)  # measured − predicted
-    cp = C.score_part(filled(), meas, "Cp", m_pred)
+    cp = C.score_part(filled(), meas, "Cp")
     assert cp["q1"]["memory_host"] == {"predicted": True, "measured": True, "outcome": "holds"}
     assert cp["q1"]["order"]["measured"] == ["e24-resident", "e24-lease", "e24-sbx"]
     assert cp["q1"]["order"]["outcome"] == "holds"
@@ -440,12 +440,12 @@ def test_unlabelled_labelled_rung_is_not_tested(meas, m_pred):
     """Ruling R27: a labelled rung whose label cannot be computed scores not tested, never False or out."""
     m2 = copy.deepcopy(meas)
     m2["ladders"]["Cp"]["e24-resident"]["label"] = None
-    cp = C.score_part(filled(), m2, "Cp", m_pred)
+    cp = C.score_part(filled(), m2, "Cp")
     assert cp["q1"]["memory_host"] == {"predicted": True, "measured": None, "outcome": "not tested"}
     by = {r["arm"]: r for r in cp["arms"]}
     assert by["e24-resident"]["label_score"].startswith("not tested")
     m2["ladders"]["D"]["e24-sbx"]["label"] = None
-    by = {r["arm"]: r for r in C.score_part(filled(), m2, "D", m_pred)["arms"]}
+    by = {r["arm"]: r for r in C.score_part(filled(), m2, "D")["arms"]}
     assert by["e24-sbx"]["label_score"].startswith("not tested")
 
 
@@ -477,3 +477,25 @@ def test_committed_thresholds_are_the_scripts_output():
             want = {c: x["threshold_ms"] for c, x in prov["points"][pt][a]["classes"].items()}
             assert classes == want, (pt, a)
     assert set(p["n1_thresholds"]) == {"default", "lowduty", "pin2700"}
+
+
+def test_no_model_override_bypasses_the_seal(tmp_path, meas):
+    """Final review Important 1: M is scored only from the sealed files (M.file, M.extensions), by their sha256;
+    neither CLI takes another model file, and the scoring API has no override."""
+    other = tmp_path / "other-M.json"
+    m = load(M_MINI)
+    m["cells"]["D"]["resident-inf"] = {"range": [1024, 1024], "n_star": 1000.0, "label": "cpu"}
+    other.write_text(json.dumps(m))
+    pp = tmp_path / "pred.json"
+    pp.write_text(json.dumps(filled()))
+    r = run(os.path.join(HERE, "check_predictions.py"), "score", RUNS, "--predictions", pp, "--model", other)
+    assert r.returncode == 2 and "--model" in r.stderr, r.stderr
+    with pytest.raises(SystemExit) as e:
+        R.main([RUNS, str(tmp_path / "out"), "--predictions", str(pp), "--model", str(other)], meas=meas)
+    assert e.value.code == 2
+    import inspect
+    assert "m_pred" not in inspect.signature(C.scorecard).parameters
+    assert "m_pred" not in inspect.signature(C.score_part).parameters
+    # the sealed path still scores M from M.file
+    rows = C.scorecard(filled(), meas, base=E26)["M"]["rows"]
+    assert {r["cell"] for r in rows} == {"D", "Cp", "H", "X1off"}

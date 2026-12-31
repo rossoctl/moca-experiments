@@ -1,7 +1,7 @@
 """E26's predictions file (SPEC §10): its checks before each seal, and the scoring of sealed parts. Stdlib only.
 
     python3 check_predictions.py [PREDICTIONS_JSON]          exit 0 valid, 1 not (default ../predictions.json)
-    python3 check_predictions.py score RUNS [--predictions P] [--model M_JSON] [--base-khz KHZ]
+    python3 check_predictions.py score RUNS [--predictions P] [--base-khz KHZ]
                                                              the scorecard as JSON (results.measure on RUNS)
 
 E24's check_predictions.py is the model. The file (rig/chain.sh reads the four flags, cells.{H,D,Cp}.ARM.range and
@@ -658,15 +658,15 @@ def m_sources(pred, base=E26_DIR):
     return out
 
 
-def score_part(pred, meas, unit, m_pred=None, base=E26_DIR):
+def score_part(pred, meas, unit, base=E26_DIR):
     """The scored outcome of one unit (UNITS) of a sealed pred against meas (results.measure). Unsealed when the
-    unit's flag is false (SEAL_OF)."""
+    unit's flag is false (SEAL_OF). M is scored from its sealed files only (m_sources: M.file and M.extensions, whose
+    sha256 check_predictions checks): there is no other model input, so nothing can bypass M's seal."""
     flag = SEAL_OF[unit]
     if pred.get(flag) is not True:
         raise Unsealed("%s: %s is false: its predictions are not scored (SPEC §10)" % (unit, flag))
     if unit == "M":
-        src = {c: m_pred for c in M_SCORED} if m_pred is not None else m_sources(pred, base)
-        return _score_m(pred, meas, src)
+        return _score_m(pred, meas, m_sources(pred, base))
     if unit in ("T1", "T2"):
         return _score_t_eq(pred, meas, unit)
     if unit in ("T3A", "T3C"):
@@ -684,7 +684,7 @@ def score_part(pred, meas, unit, m_pred=None, base=E26_DIR):
     raise KeyError(unit)
 
 
-def scorecard(pred, meas, m_pred=None, base=E26_DIR):
+def scorecard(pred, meas, base=E26_DIR):
     """{unit: score_part's result, {"unsealed": flag} or {"invalid": [error, ...]}} for every unit."""
     errs = check_predictions(pred, base)
     if errs:
@@ -692,7 +692,7 @@ def scorecard(pred, meas, m_pred=None, base=E26_DIR):
     out = {}
     for u in UNITS:
         try:
-            out[u] = score_part(pred, meas, u, m_pred, base)
+            out[u] = score_part(pred, meas, u, base)
         except Unsealed:
             out[u] = {"unsealed": SEAL_OF[u]}
     return out
@@ -706,11 +706,10 @@ def main(argv=None):
         ap = argparse.ArgumentParser(prog="check_predictions.py score")
         ap.add_argument("runs")
         ap.add_argument("--predictions", default=DEFAULT)
-        ap.add_argument("--model")
         ap.add_argument("--base-khz", type=int, default=results.BASE_KHZ)
         a = ap.parse_args(argv[1:])
         pred = _load(a.predictions)
-        card = scorecard(pred, results.measure(a.runs, base_khz=a.base_khz), _load(a.model) if a.model else None)
+        card = scorecard(pred, results.measure(a.runs, base_khz=a.base_khz))
         print(json.dumps(card, indent=1, sort_keys=True, default=str))
         return 0
     path = argv[0] if argv else DEFAULT
