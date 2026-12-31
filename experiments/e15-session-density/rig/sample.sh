@@ -48,6 +48,11 @@
 #   vm_dirty            E17C=1 only: {"<cgroup>": memory.stat file_dirty} (bytes) for the same VMs, left out
 #                       where memory.stat or its file_dirty is missing. With E17C unset (or anything but 1)
 #                       neither field is written and the line is as before
+#   host_slice_cpu_usec E26=1 only (experiments/e26-clock-cells/SPEC.md §9): cpu.stat usage_usec of
+#                       e15.slice/e15-host.slice, where the e26-host arm's commands run (one scope per Exec;
+#                       cumulative, null while the slice does not exist: systemd removes an empty slice, and the
+#                       chain stops it at each e26-host rung's start and end, so a reader sums the positive steps).
+#                       With E26 unset (or anything but 1) the field is not written and the line is as before
 #   worker              the worker's /stats JSON (SH_DIAG_STATS_ADDR), when it answers
 #
 # Environment: E15_SLICE_DIR (default /sys/fs/cgroup/e15.slice), E15_STATS_URL
@@ -56,7 +61,8 @@
 # diskstats device name; default: the device findmnt names for E15_DISK_PATH), E15_PROC (default
 # /proc; tests point it at a fixture tree), E17C (1: write vm_fp and vm_dirty; rung.sh's environment,
 # inherited), E24 (1: write core_occ_lo and core_occ_hi; inherited the same way), E15_SYS (default /sys; the
-# topology root E24 reads, tests point it at a fixture tree).
+# topology root E24 reads, tests point it at a fixture tree), E26 (1: write host_slice_cpu_usec; inherited the same
+# way).
 set -uo pipefail
 
 [ $# -eq 3 ] || {
@@ -76,6 +82,8 @@ FP_ON=0
 [ "${E17C:-}" != 1 ] || FP_ON=1
 OCC_ON=0
 [ "${E24:-}" != 1 ] || OCC_ON=1
+HOSTCPU_ON=0
+[ "${E26:-}" != 1 ] || HOSTCPU_ON=1
 # The block device behind DISK_PATH, by name as /proc/diskstats lists it.
 DISK_DEV=${E15_DISK_DEV:-}
 if [ -z "$DISK_DEV" ] && command -v findmnt >/dev/null 2>&1; then
@@ -279,6 +287,7 @@ while [ "$stop" -eq 0 ]; do
   [ -n "$dawait_field" ] && line+=",\"disk_await_ms\":$dawait_field"
   line+=",\"procs\":$procs_n,\"vm_mem\":{$vm_json}"
   [ "$FP_ON" = 1 ] && line+=",\"vm_fp\":{$fp_json},\"vm_dirty\":{$dirty_json}"
+  [ "$HOSTCPU_ON" = 1 ] && line+=",\"host_slice_cpu_usec\":$(num "$(cpu_usec "$E15_DIR/e15-host.slice")")"
   [ -n "$stats" ] && line+=",\"worker\":$stats"
   line+="}"
   printf '%s\n' "$line" >>"$OUT"

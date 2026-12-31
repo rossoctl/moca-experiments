@@ -40,6 +40,16 @@ _EXP = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 LIB_SHA = {p: hashlib.sha256(open(os.path.join(_EXP, rel), "rb").read()).hexdigest() for p, rel in (
     (LIB_DEFAULT, os.path.join("e15-session-density", "results", "metal", "library.json")),
     (LIB_PIN, os.path.join("e24-density-model", "library", "library-pin2700.json")))}  # the files the rig replays
+HOST = "e26-host"
+ARM_CPU_PER = {"e24-resident": 100.0, "e24-sbx": 50.0, "e24-lease": 80.0, HOST: 1000.0}  # sessions per worker-slice core
+
+
+def HOST_SLICE_USEC(n, t):
+    """e15-host.slice's usage_usec at sample t: n / 200 cores, the counter restarting at t = 150 (the slice removed
+    and recreated); in the window [100, 200] (samples 120, 150, 180) its CPU is (30 + 30) s x n / 200."""
+    return int(n / 200.0 * (t if t < 150 else t - 150 + 30) * 1e6)
+
+
 LATENCY_US = {"POLL": 0, "C1": 2, "C1E": 10, "C6": 170}  # each CPU's cpuidle exit latencies: sum 182 us
 
 
@@ -94,9 +104,22 @@ def rung(point, arm, n, tag, seed, slow, spread=0.01, label=None, cpu=20.0, occ=
         calls.append({"session": sess, "trace": tr, "class": "read", "planned_dur_ms": SHORT_PLANNED, "tail_ms": 0,
                       "observed_ms": SHORT_PLANNED + short_added, "status": "ok", "in_window": True})
     jlines(calls, d, "calls.jsonl")
-    jlines([{"t": t, "ts": T0 + t, "host_cpu_busy_pct": cpu, "core_occ_lo": occ[0], "core_occ_hi": occ[1],
-             "psi_cpu_some_avg10": psi, "mem_available_kb": int(avail_gib * 1048576), "vm_mem": {}, "worker": {}}
-            for t in (0.0, 120.0, 150.0, 180.0)], d, "samples.jsonl")
+    samples = []
+    for t in (0.0, 120.0, 150.0, 180.0):
+        x = {"t": t, "ts": T0 + t, "host_cpu_busy_pct": cpu, "core_occ_lo": occ[0], "core_occ_hi": occ[1],
+             "psi_cpu_some_avg10": psi, "mem_available_kb": int(avail_gib * 1048576), "vm_mem": {}, "worker": {},
+             # the worker slice's cumulative CPU (SPEC §9): n / ARM_CPU_PER cores
+             "slice_cpu_usec": int(n / ARM_CPU_PER[arm] * t * 1e6)}
+        if arm == HOST:  # e26-host's commands (e15-host.slice): n / 200 cores; the slice is recreated at t = 150
+            x["host_slice_cpu_usec"] = HOST_SLICE_USEC(n, t)
+        samples.append(x)
+    jlines(samples, d, "samples.jsonl")
+    if arm != HOST:  # threadcpu.sh's sample: 2 VMs, guest (fc_vcpu) 3 s and VMM 1 s each (guest share 0.75)
+        vms = [{"pid": 100 + k, "start": 5, "threads": [
+            {"tid": 1000 + k, "comm": "firecracker", "utime": 60, "stime": 40},
+            {"tid": 2000 + k, "comm": "fc_vcpu 0", "utime": 250, "stime": 50}]} for k in range(2)]
+        jlines([{"t": 150.0, "clk_tck": 100, "vms": vms, "sampler": {"self_s": 0.5, "children_s": 0.25}}], d,
+               "threadcpu.jsonl")
     jlines([{"t0": int(T0) + t0, "secs": 60, "aperf_mperf": mhz / 2400.0, "llc_misses_per_s": llc,
              "mem_read_mib_s": dram} for t0 in (110, 130)], d, "perf.jsonl")
     holds = worst <= 1.25

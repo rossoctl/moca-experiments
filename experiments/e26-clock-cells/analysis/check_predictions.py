@@ -4,10 +4,10 @@
     python3 check_predictions.py score RUNS [--predictions P] [--base-khz KHZ]
                                                              the scorecard as JSON (results.measure on RUNS)
 
-E24's check_predictions.py is the model. The file (rig/chain.sh reads the four flags, cells.{H,D,Cp}.ARM.range and
+E24's check_predictions.py is the model. The file (rig/chain.sh reads the six flags, cells.{H,D,Cp}.ARM.range and
 n1_thresholds[POINT][ARM][CLASS] through E24's chainlib.py and chain26.py):
 
-    {"m_sealed", "full_sealed", "capped_sealed", "cprime_sealed": bool,
+    {"m_sealed", "full_sealed", "capped_sealed", "cprime_sealed", "h_sealed", "d_sealed": bool,
      "M": {"file", "sha256", "extensions": {"H"|"X1off": {"file", "sha256"}}, "scored_on", "not_scored_on",
            "arm_names"},                                                      model M (SPEC §7), by reference (R26)
      "cells": {"H"|"D"|"Cp": {ARM: {"range": [lo, hi], "n_star": N, "label"}}},   the hand-written set (§10)
@@ -17,11 +17,13 @@ n1_thresholds[POINT][ARM][CLASS] through E24's chainlib.py and chain26.py):
 
 Seals (SPEC §8): m_sealed first (every other flag needs it). It pins M's base file (cells D and Cp) by M.sha256, and
 that file may not change afterwards; M's H and X1off extensions are their own files under M.extensions, each checked
-at full_sealed (ruling R26). full_sealed: T's A rungs (T1, T3 in A), H and X1; capped_sealed: T's C rungs (T2, T3 in
-C), X2 and D; cprime_sealed: C′. M's files are relative to this experiment's dir (experiments/e26-clock-cells). A flag
-that is true requires its part's values (a null is an error), and the rule block and T's, X1's and X2's constants must
-equal the code's (constant_errors); a value filled in before its seal is checked as usual. T's, X1's and X2's
-predictions are SPEC §6's own claims, written in the template with their thresholds; their flag seals them.
+at full_sealed (ruling R26). full_sealed: T's A rungs (T1, T3 in A), H's readings and X1; capped_sealed: T's C rungs
+(T2, T3 in C) and X2; cprime_sealed: C′; h_sealed (needs full_sealed) and d_sealed (needs capped_sealed): the
+hand-written cells.H and cells.D, each sealed after its part's calibration (ruling R28). M's files are relative to
+this experiment's dir (experiments/e26-clock-cells). A flag that is true requires its part's values (a null is an
+error), and the rule block and T's, X1's and X2's constants must equal the code's (constant_errors); a value filled in
+before its seal is checked as usual. T's, X1's and X2's predictions are SPEC §6's own claims, written in the template
+with their thresholds; their flag seals them.
 
 Scoring (score_part, scorecard): a unit whose flag is false is refused (Unsealed; the scorecard says "unsealed"), and
 nothing is scored while the file is not valid. M is scored only on D, C′, H and X1's SMT-off rungs (M_SCORED), never
@@ -48,7 +50,11 @@ CHAIN_SH = os.path.join(E26_DIR, "rig", "chain.sh")
 ARMS3 = ("e24-resident", "e24-sbx", "e24-lease")
 HOST_ARM = "e26-host"
 PAIRS = (("e24-resident", "e24-sbx"), ("e24-resident", "e24-lease"), ("e24-sbx", "e24-lease"))
-FLAGS = ("m_sealed", "full_sealed", "capped_sealed", "cprime_sealed")
+FLAGS = ("m_sealed", "full_sealed", "capped_sealed", "cprime_sealed", "h_sealed", "d_sealed")
+# ruling R28: H's and D's hand-written predictions (cells.H, cells.D) are written from their parts' calibrations
+# (SPEC §10), so each is sealed after its calibration and before its first measured rung, as C′'s; each flag needs
+# its stage's flag first
+FLAG_NEEDS = {"h_sealed": "full_sealed", "d_sealed": "capped_sealed"}
 # the ladder parts: chain.sh's points, tags and ladders (test_ladders_and_tags_match_the_chain)
 PARTS = {
     "TA": {"point": "default", "tag": "ta", "ladder": [160, 192, 256, 320], "arms": ARMS3, "part": "T",
@@ -56,10 +62,10 @@ PARTS = {
     "TC": {"point": "lowduty", "tag": "tc", "ladder": [512, 768, 1024, 1280], "arms": ARMS3, "part": "T",
            "seal": "capped_sealed", "clock": "shipped", "host": "capped", "title": "T, cell C"},
     "H": {"point": "default", "tag": "h", "ladder": [128, 160, 192, 224, 256, 288, 320, 384, 448, 512],
-          "arms": (HOST_ARM,), "part": "H", "seal": "full_sealed", "clock": "shipped", "host": "full",
+          "arms": (HOST_ARM,), "part": "H", "seal": "h_sealed", "clock": "shipped", "host": "full",
           "title": "H, no sandbox"},
     "D": {"point": "midduty", "tag": "d", "ladder": [256, 320, 384, 448, 512, 640, 768, 1024], "arms": ARMS3,
-          "part": "D", "seal": "capped_sealed", "clock": "shipped", "host": "capped", "title": "D, mid duty"},
+          "part": "D", "seal": "d_sealed", "clock": "shipped", "host": "capped", "title": "D, mid duty"},
     "Cp": {"point": "lowduty-pin2700", "tag": "cp", "ladder": [768, 1024, 1280, 1536, 1792, 2048, 2560, 3072],
            "arms": ARMS3, "part": "Cp", "seal": "cprime_sealed", "clock": "pinned", "host": "capped",
            "title": "C′, pinned low duty"},
@@ -89,9 +95,10 @@ M_EXTENSIONS = {"H": "full_sealed", "X1off": "full_sealed"}  # each its own file
 M_CELL_SEAL = {"D": "capped_sealed", "Cp": "cprime_sealed", "H": "full_sealed", "X1off": "full_sealed"}
 UNITS = ("M", "T1", "T3A", "H", "X1", "T2", "T3C", "X2", "D", "Cp")
 SEAL_OF = {"M": "m_sealed", "T1": "full_sealed", "T3A": "full_sealed", "H": "full_sealed", "X1": "full_sealed",
-           "T2": "capped_sealed", "T3C": "capped_sealed", "X2": "capped_sealed", "D": "capped_sealed",
+           "T2": "capped_sealed", "T3C": "capped_sealed", "X2": "capped_sealed", "D": "d_sealed",
            "Cp": "cprime_sealed"}
-N1_POINT = {"full_sealed": "default", "capped_sealed": "lowduty"}  # the check rungs' points (chain.sh TA; TC, X2)
+# the check rungs' points per flag (chain.sh: TA's at default, X1's SMT-on one at pin2700; TC's and X2's at lowduty)
+N1_POINT = {"full_sealed": ("default", "pin2700"), "capped_sealed": ("lowduty",)}
 EQUIVALENT, A_AHEAD, B_AHEAD, INCONCLUSIVE = "equivalent", "a_ahead", "b_ahead", "inconclusive"  # cluster.py's
 HOLDS, FAILS, NOT_TESTED = "holds", "fails", "not tested"
 X2_FALSIFIED = "the C-state explanation is falsified"  # SPEC §6.4: X2a fails with the manipulation check passed
@@ -270,6 +277,8 @@ def check_predictions(pred, base=E26_DIR):
     flag = {k: pred[k] for k in FLAGS}
     errs += ["%s needs m_sealed: M is sealed before anything else (SPEC §8, §10)" % k
              for k in FLAGS[1:] if flag[k] and not flag["m_sealed"]]
+    errs += ["%s needs %s: its hand-written predictions are sealed after that stage's calibration (ruling R28)"
+             % (k, need) for k, need in FLAG_NEEDS.items() if flag[k] and not flag[need]]
     if any(flag.values()):
         errs += constant_errors(pred)
     if flag["m_sealed"]:
@@ -294,9 +303,10 @@ def check_predictions(pred, base=E26_DIR):
     if (flag["cprime_sealed"] or order is not None) and not (isinstance(order, list) and
                                                              sorted(order) == sorted(ARMS3)):
         errs.append("Cp_q1.order %r must list the three arms, lowest range first" % (order,))
-    for k, point in N1_POINT.items():
+    for k, points in N1_POINT.items():
         if flag[k]:
-            errs += _n1_errors(pred, point)
+            for point in points:
+                errs += _n1_errors(pred, point)
     return errs
 
 
@@ -460,7 +470,8 @@ def _score_h(pred, meas):
     outcome = ("not read" if "not read" in rs else rs[0] if len(set(rs)) == 1 else "mixed")
     return {"pairs": pairs, "outcome": outcome,
             "mde": pred["H"]["mde"]["if_h1"] if outcome == "H1" else None,
-            "cell": _hand_rows(pred["cells"]["H"], meas, "H", (HOST_ARM,))}
+            "cell": (_hand_rows(pred["cells"]["H"], meas, "H", (HOST_ARM,)) if pred.get("h_sealed") is True
+                     else {"unsealed": "h_sealed"})}  # ruling R28: the hand cell has its own seal
 
 
 def _fixed(meas, key, arm, n):
@@ -635,7 +646,7 @@ def _score_m_fixed(meas, c, a, mp):
             continue
         inside = None if got.get("lo") is None else got["lo"] <= v["p95"] <= got["hi"]
         rungs[n] = {"predicted": v.get("p95"), "measured": got["p95"], "lo": got.get("lo"), "hi": got.get("hi"),
-                    "error": v.get("p95") - got["p95"], "inside": inside}
+                    "error": got["p95"] - v.get("p95"), "inside": inside}
     return {"score": "scored" if any(r["measured"] is not None for r in rungs.values()) else "not run",
             "rungs": rungs}
 

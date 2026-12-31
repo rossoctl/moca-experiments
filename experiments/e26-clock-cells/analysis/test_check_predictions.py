@@ -29,7 +29,7 @@ M_MINI = os.path.join(MINI, "predictions-M.json")
 RIG = os.path.join(E26, "rig")
 CHAINLIB = os.path.join(E26, "..", "e24-density-model", "rig", "chainlib.py")
 CHAIN26 = os.path.join(RIG, "chain26.py")
-FLAGS = ("m_sealed", "full_sealed", "capped_sealed", "cprime_sealed")
+FLAGS = ("m_sealed", "full_sealed", "capped_sealed", "cprime_sealed", "h_sealed", "d_sealed")
 
 
 def load(p):
@@ -166,10 +166,14 @@ def test_sealed_flags_require_their_values():
     p = template()
     p["full_sealed"] = True
     errs = C.check_predictions(p, base=E26)
-    for want in ("m_sealed", "cells.H.e26-host.range", "cells.H.e26-host.label", "H.readings.e24-sbx",
-                 "n1_thresholds.default"):
+    for want in ("m_sealed", "H.readings.e24-sbx", "n1_thresholds.default", "n1_thresholds.pin2700"):
         assert any(want in e for e in errs), (want, errs)
-    assert not any("cells.D" in e or "cells.Cp" in e for e in errs)  # capped and C′ parts wait for their seals
+    # capped and C′ parts wait for their seals; cells.H waits for h_sealed (ruling R28)
+    assert not any("cells.D" in e or "cells.Cp" in e or "cells.H" in e for e in errs)
+    p["h_sealed"] = True
+    errs = C.check_predictions(p, base=E26)
+    for want in ("cells.H.e26-host.range", "cells.H.e26-host.label"):
+        assert any(want in e for e in errs), (want, errs)
     p = filled(("m_sealed", "full_sealed"))
     assert C.check_predictions(p, base=E26) == []
     p["cells"]["H"]["e26-host"]["range"] = [256, 300]  # 300 is not on H's ladder
@@ -246,6 +250,44 @@ def test_m_base_pinned_extensions_sealed_with_their_part(tmp_path):
     bp.write_text(json.dumps(base))
     errs = C.check_predictions(p, base=E26)
     assert any(e.startswith("M.sha256") and "changed since its seal" in e for e in errs), errs
+
+
+def test_h_and_d_hand_cells_have_their_own_seals(meas):
+    """Ruling R28: cells.H and cells.D are written from their parts' calibrations (SPEC §10), so they are sealed by
+    h_sealed and d_sealed, after full_sealed and capped_sealed; the template has both false."""
+    t = template()
+    assert t["h_sealed"] is False and t["d_sealed"] is False
+    assert C.PARTS["H"]["seal"] == "h_sealed" and C.PARTS["D"]["seal"] == "d_sealed"
+    # a flag before its stage's flag is an error
+    p = filled(("m_sealed", "h_sealed", "d_sealed"))
+    errs = C.check_predictions(p, base=E26)
+    assert any(e.startswith("h_sealed needs full_sealed") for e in errs), errs
+    assert any(e.startswith("d_sealed needs capped_sealed") for e in errs), errs
+    # full_sealed without h_sealed: cells.H may stay null; capped_sealed without d_sealed: cells.D may stay null
+    p = filled(("m_sealed", "full_sealed", "capped_sealed"))
+    p["cells"]["H"]["e26-host"] = {"range": None, "n_star": None, "label": None}
+    p["cells"]["D"] = {a: {"range": None, "n_star": None, "label": None} for a in C.ARMS3}
+    assert C.check_predictions(p, base=E26) == []
+    # ... and is scored as unsealed: H's readings are, its hand cell is not; D is refused
+    card = C.scorecard(p, meas, base=E26)
+    assert card["H"]["cell"] == {"unsealed": "h_sealed"} and "pairs" in card["H"]
+    assert card["D"] == {"unsealed": "d_sealed"}
+    with pytest.raises(C.Unsealed):
+        C.score_part(p, meas, "D")
+    # with its flag: the null cells are errors, and once filled they are scored
+    for k, want in (("h_sealed", "cells.H.e26-host"), ("d_sealed", "cells.D.e24-resident")):
+        q = copy.deepcopy(p)
+        q[k] = True
+        assert any(e.startswith(want) for e in C.check_predictions(q, base=E26)), k
+    card = C.scorecard(filled(), meas, base=E26)
+    assert isinstance(card["H"]["cell"], list) and "arms" in card["D"]
+
+
+def test_x1_check_rung_threshold_needed_at_full_sealed():
+    """Final review Important 4: X1's SMT-on check rung is gated by n1_thresholds.pin2700, so full_sealed needs it."""
+    p = filled(("m_sealed", "full_sealed"))
+    del p["n1_thresholds"]["pin2700"]
+    assert any(e.startswith("n1_thresholds.pin2700.e24-resident is missing") for e in C.check_predictions(p, base=E26))
 
 
 # --- scoring ---------------------------------------------------------------------------------------------------------
@@ -410,6 +452,8 @@ def test_m_not_scored_on_T_X2base_X1baseline(meas, m_pred):
     assert by[("Cp", "e24-lease")]["score"].startswith("out")  # M [3072, 3072], measured 1536-1536: 4 steps low
     assert by[("Cp", "e24-lease")]["steps"] == -4
     assert by[("X1off", "e24-resident")]["rungs"][448]["measured"] == pytest.approx(1.08, abs=0.02)
+    x = by[("X1off", "e24-resident")]["rungs"][448]  # Minor 6: the error is measured - predicted, as N*'s
+    assert x["error"] == pytest.approx(x["measured"] - x["predicted"]) and x["predicted"] == 1.1
 
 
 def test_hand_written_cells_and_q1(meas, m_pred):

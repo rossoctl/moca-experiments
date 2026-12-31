@@ -6,11 +6,15 @@
  "full_sealed": false,
  "capped_sealed": false,
  "cprime_sealed": false,
+ "h_sealed": false,
+ "d_sealed": false,
  "seals": {
   "m_sealed": "M (SPEC §7), with its code and fitted parameters, before any measured E26 rung",
-  "full_sealed": "T's A rungs (T1, T3 in A), H (cells.H, H.readings) and X1; needs m_sealed; before the full-host stages",
-  "capped_sealed": "T's C rungs (T2, T3 in C), X2 and D (cells.D); needs m_sealed; after the cap",
-  "cprime_sealed": "C′ (cells.Cp, Cp_q1); needs m_sealed; after the C′ smoke rung, its checks and its calibrations"
+  "full_sealed": "T's A rungs (T1, T3 in A), H's readings (H.readings) and X1; needs m_sealed; before the full-host stages",
+  "capped_sealed": "T's C rungs (T2, T3 in C) and X2; needs m_sealed; after the cap",
+  "cprime_sealed": "C′ (cells.Cp, Cp_q1); needs m_sealed; after the C′ smoke rung, its checks and its calibrations",
+  "h_sealed": "H's hand-written cell (cells.H); needs full_sealed; after H's calibration, before H's first measured rung (ruling R28)",
+  "d_sealed": "D's hand-written cells (cells.D); needs capped_sealed; after D's calibrations, before D's first measured rung (ruling R28)"
  },
  "rule": {
   "primary": "the session-cluster reading (SPEC §4.1)",
@@ -28,7 +32,9 @@
    5,
    95
   ],
-  "equivalence_delta": 0.05
+  "equivalence_delta": 0.05,
+  "equivalence_pairing": "ruling R6: the equivalence bootstrap resamples the two arms independently (unpaired): SPEC §4.2 names no pairing, and unpaired is the conservative choice (a wider interval)",
+  "interval_needs": "ruling R8: a reading has an interval only when at least one seed has at least 2 session clusters in the worst group; otherwise it reads `within noise` (lo and hi none; an equivalence reads inconclusive, an N* has no interval)"
  },
  "M": {
   "file": "analysis/clock-model/predictions-M.json",

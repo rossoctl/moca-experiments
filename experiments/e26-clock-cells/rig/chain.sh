@@ -3,8 +3,8 @@
 # experiments/e26-clock-cells/rig/chain.sh STAGE [ARM...] -- E26's run chain on the E15 metal host (SPEC §6, §8; PLAN
 # Task 8). E24's chain (experiments/e24-density-model/rig/chain.sh) is its model; its chainlib.py is used as it is.
 #
-# Run by the controller only, detached, from the staged copy:
-#   cd /srv/e15 && nohup bash /srv/e15/src/e26/rig/chain.sh TA >>/srv/e15/e26/TA.out 2>&1 &
+# Run by the controller only, detached, from the staged copy, as its own process group's leader (setsid):
+#   cd /srv/e15 && setsid nohup bash /srv/e15/src/e26/rig/chain.sh TA >>/srv/e15/e26/TA.out 2>&1 &
 #
 # Stages, in SPEC §8's order (the cap and the uncap between them are manual steps: this chain never reboots and never
 # runs cap.sh apply or undo):
@@ -20,18 +20,27 @@
 #                     -e24 binaries and e26-worker): every later stage refuses without it or when a binary changed.
 #   TA        full    T's A rungs (SPEC §6.5): one N = 1 check rung per arm, then per arm T's ladder 160 192 256 320 at
 #                     point default, seeds 7 8 9, warm-up 1200 s (verdict.py: 320 only when 256 does not read fail)
-#   H         full    part H (§6.2): the e26-host calibration (baseline.sh default e26-host), then H's ladder 128 160 192
-#                     224 256 288 320 384 448 512, warm-up 1200 s, from two rungs below cells.H.e26-host.range
+#   H         full    part H (§6.2): the e26-host calibration (baseline.sh default e26-host); h_sealed (exit 6 here: H's
+#                     hand-written cell is written from that calibration, ruling R28); then H's ladder 128 160 192 224
+#                     256 288 320 384 448 512, warm-up 1200 s, from two rungs below cells.H.e26-host.range
 #   X1        full    part X1 (§6.3), e24-resident: SMT off, then the pin (turbo.sh pin 2700000); the SMT-off N = 1
 #                     calibration at point pin2700-smtoff (points.sh: pin2700 under its own name, so cell A′'s pin2700
 #                     calibration is never rewritten); its rungs 384 448 512 (seeds 1-3 at 448, seed 1 elsewhere); then
-#                     unpin, SMT on and the policy check; the pin again and the SMT-on baselines at point pin2700
-#                     (judged on cell A′'s live pinned calibration) 448 512 (seeds 1-3 at 448). Warm-up 1200 s. Trap:
+#                     unpin, SMT on and the policy check; the pin again, one N = 1 check rung at point pin2700 (gated
+#                     by n1_thresholds.pin2700, as TA's), and the SMT-on baselines at point pin2700 (judged on cell
+#                     A′'s live pinned calibration) 448 512 (seeds 1-3 at 448). Warm-up 1200 s. Trap:
 #                     unpin, then SMT on, then every cpufreq policy compared with the stage start's snapshot
 #   anchor    full    the all-core anchor (information): an N = 1 e24-resident calibration at point anchor (points.sh:
-#                     default under its own name) while burners hold every CPU but cpu0 busy: `stress-ng --cpu N-1
-#                     --taskset 1-(N-1)` when stress-ng is on PATH, else one `taskset -c K bash -c 'while :; do :; done'`
-#                     per CPU K (ruling R5); $OUT/anchor-burner.txt records which. Trap: the burners killed
+#                     default under its own name) while burners hold every CPU busy but cpu0's core (both hyper-threads,
+#                     cpu0's thread_siblings_list), each at SCHED_IDLE (`chrt -i 0`), so the calibration's own processes
+#                     preempt them wherever they run and the reading is the all-core clock, not CPU contention:
+#                     `chrt -i 0 stress-ng --cpu K --taskset LIST` when stress-ng is on PATH, else one `chrt -i 0 taskset
+#                     -c C bash -c 'while :; do :; done'` per burned CPU C (ruling R5). The calibration's processes are
+#                     not pinned to cpu0's core: its worker, VMs, driver and null responder are systemd-run units
+#                     (E15's lib.sh), which do not inherit the chain's CPU affinity, and pinning them would change
+#                     E15's rig code for an information reading; SCHED_IDLE is what keeps them off the burners' way.
+#                     $OUT/anchor-burner.txt records the burner, the burned CPUs, the policy and the free core. Trap:
+#                     the burners killed
 #   TC        capped  T's C rungs: one N = 1 check rung per arm, then per arm 512 768 1024 1280 at point lowduty, seeds
 #                     7 8 9, warm-up 3600 s, K x2 (E24's cell C, ruling R10)
 #   X2        capped  part X2 (§6.4), e24-sbx and e24-resident at point lowduty, settings base, deep, shallow in turn
@@ -39,8 +48,9 @@
 #                     rung; per setting one N = 1 check rung per arm (gated in base, reported in deep and shallow), then
 #                     1024 x seeds 1 2 per arm, warm-up 3600 s, K x2, with the manipulation check after each rung of deep
 #                     and shallow (chain26.py manip). Trap: cstates.sh base
-#   D         capped  part D (§6.6): per arm the midduty calibration, then D's ladder 256 320 384 448 512 640 768 1024,
-#                     warm-up 7200 s for e24-resident and 3600 s for the others, K x2, from two rungs below
+#   D         capped  part D (§6.6): per arm the midduty calibration; d_sealed (exit 6 here: D's hand-written cells
+#                     are written from those calibrations, ruling R28); then D's ladder 256 320 384 448 512 640 768
+#                     1024, warm-up 7200 s for e24-resident and 3600 s for the others, K x2, from two rungs below
 #                     cells.D.ARM.range
 #   Cp-smoke  capped  C′'s smoke (§6.1), pinned: the lowduty-pin2700 calibrations of e24-resident and e24-sbx (shared
 #                     with Cp through their live markers), then N = 3072 per arm, tag cpsmoke, seed 1, warm-up 7200 s,
@@ -56,8 +66,10 @@
 # left pinned, with SMT off, a cpuidle state disabled or a switch record); host shape: the full stages need MemTotal >
 # 300 GiB, the capped ones `cap.sh verify` (exit 2); $OUT/binaries.sha256, every stage after bringup (exit 2); seals
 # (exit 6, nothing run): TA, H and X1 need predictions.json's m_sealed and full_sealed, TC, X2 and D m_sealed and
-# capped_sealed, Cp m_sealed (and cprime_sealed after its calibrations, before its first measured rung); a flag false
-# or missing refuses. TA, TC, X2 and X1's SMT-on rungs reuse E24's calibrations: E24's live marker
+# capped_sealed, Cp, anchor and Cp-smoke m_sealed; H, D and Cp check h_sealed, d_sealed and cprime_sealed after their
+# calibrations, before their first measured rung (ruling R28: their hand-written predictions are written from those
+# calibrations); a flag false or missing refuses. Every stage but bringup also needs check_predictions.py PRED to
+# exit 0 (exit 6 otherwise), so a flag set over a changed M file, or over a value missing, is refused. TA, TC, X2 and X1's SMT-on rungs reuse E24's calibrations: E24's live marker
 # ($E24_OUT/baseline-POINT-ARM.live) must be full (default), capped (lowduty) or pinned (pin2700), else exit 2.
 #
 # Rungs. Every rung is one rung.sh ARM N POINT call (E26=1) with E15_SEED, E15_WARMUP_S, E15_TAG, E15_K_MULT and E24's
@@ -82,14 +94,16 @@
 #
 # Signals: INT or TERM end the chain through the EXIT trap's restore, which ignores further signals until it is done.
 # Bash runs the trap only once the foreground command (a rung.sh, a baseline.sh) has returned, so stop the chain as a
-# process group (kill -TERM -PGID: the nohup'ed chain is its group's leader), which ends the rung too.
+# process group, which ends the rung too. The chain leads its own process group only when started with setsid (as
+# above; nohup alone leaves it in the launching shell's group): find the group with `ps -o pgid= -p CHAIN_PID`, then
+# `kill -TERM -<pgid>`.
 #
 # Output: "E26 <stage> <arm> ..." lines (arm "-" for the stage); a .done file per (stage, step) in $OUT, so a rerun
 # skips finished steps; per part x arm $OUT/STAGE-ARM-range.json (verdict.py range). Exit 0 done, 1 a rig error or a
 # failed bring-up check, 2 refused or usage, 4 halted, 6 refused: an unsealed part.
 # Test hooks: E26_RUNG E26_BASELINE E26_CLASSPROBE E26_SETUP E26_JUDGE E26_VERDICT E26_HOSTCHECK E26_SMT E26_CSTATES
 # E26_CSTATE E26_C1E E26_TURBO E26_CAP E26_CLOCK E26_MEASURED_DELTA E26_SLICE_STOP E26_STRESS_NG E26_TASKSET E26_MIDDUTY
-# E26_APT_MARK E26_DF E26_HOST_LIVE_TEST replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
+# E26_APT_MARK E26_DF E26_HOST_LIVE_TEST E26_CHRT E26_CHECK_PREDICTIONS replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
 # E26_PREDICTIONS E26_ROOT E24_PROC E24_SYS E24_MANIFEST E24_STATE_DIR the paths.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -127,6 +141,8 @@ MDELTA=${E26_MEASURED_DELTA:-python3 $SRC/e16/rig/measured_delta.py}
 SLICE_STOP=${E26_SLICE_STOP:-sudo -n systemctl stop e15-host.slice}
 STRESS_NG=${E26_STRESS_NG-stress-ng}
 TASKSET=${E26_TASKSET:-taskset}
+CHRT=${E26_CHRT:-chrt}
+CHECKP=${E26_CHECK_PREDICTIONS:-python3 $HERE/../analysis/check_predictions.py}
 MIDDUTY=${E26_MIDDUTY:-bash $HERE/../extract/midduty.sh}
 APT_MARK=${E26_APT_MARK:-apt-mark}
 DF=${E26_DF:-df -P}
@@ -210,10 +226,19 @@ unsealed() {
   exit 6
 }
 case "$STAGE" in
-TA | H | X1) for k in m_sealed full_sealed; do sealed "$k" || unsealed "$k"; done ;;
-TC | X2 | D) for k in m_sealed capped_sealed; do sealed "$k" || unsealed "$k"; done ;;
-Cp) sealed m_sealed || unsealed m_sealed ;; # cprime_sealed: after the calibrations, below
+TA | H | X1) for k in m_sealed full_sealed; do sealed "$k" || unsealed "$k"; done ;; # H's h_sealed: below
+TC | X2 | D) for k in m_sealed capped_sealed; do sealed "$k" || unsealed "$k"; done ;; # D's d_sealed: below
+Cp | anchor | Cp-smoke) sealed m_sealed || unsealed m_sealed ;; # Cp's cprime_sealed: after the calibrations, below
 esac
+# the whole file, as check_predictions.py checks it before a seal: a sealed M whose file changed since, or a sealed
+# flag over a missing value, refuses every stage that reads the file
+if [ "$STAGE" != bringup ]; then
+  cpo=$($CHECKP "$PRED" 2>&1) || {
+    say "- REFUSED: check_predictions.py $PRED does not pass: $(grep -v -e ': valid$' -e ': [0-9]* error(s)$' <<<"$cpo" | head -4 | tr '\n' ';')" \
+      "(a sealed file must stay valid: SPEC §10)"
+    exit 6
+  }
+fi
 # e24_live POINT ARM WANT: E24's chain marks the calibration it last wrote; a reused one must be the host's.
 e24_live() {
   local got
@@ -720,6 +745,14 @@ midduty() {
   fi
   cat "$ROOT/corpora/midduty/band.json"
 }
+# cpu_expand LIST: a sysfs CPU list (0,48 or 0-1) one CPU per line; cpu_ranges: sorted CPUs on stdin as such a list.
+cpu_expand() {
+  local p
+  for p in ${1//,/ }; do
+    if [[ "$p" == *-* ]]; then seq "${p%-*}" "${p#*-}"; else echo "$p"; fi
+  done
+}
+cpu_ranges() { awk 'NR == 1 { s = p = $1; next } $1 == p + 1 { p = $1; next } { printf "%s%s,", s, (s == p ? "" : "-" p); s = p = $1 } END { printf "%s%s\n", s, (s == p ? "" : "-" p) }'; }
 burner_kind() {
   if [ -n "$STRESS_NG" ] && command -v "${STRESS_NG%% *}" >/dev/null 2>&1; then echo stress-ng; else echo taskset; fi
 }
@@ -751,8 +784,9 @@ TA | TC)
   for arm in "${ARMS[@]}"; do climb T "$1" "$arm" "$2" "$3" "$4" "$5" "${@:5}"; done
   ;;
 H)
-  start_rung H e26-host "${LADDER_H[@]}"
   calibrate default e26-host full
+  sealed h_sealed || unsealed h_sealed # ruling R28: cells.H is written from that calibration, then sealed
+  start_rung H e26-host "${LADDER_H[@]}"
   climb H default e26-host 1200 1 h "$START" "${LADDER_H[@]}"
   ;;
 X1)
@@ -769,24 +803,31 @@ X1)
     policy_check "SMT on, unpinned" || halt - 4 "cpufreq policies not back at the snapshot after unpin and SMT on ($SNAP)"
   fi
   pin_on
+  check_rung pin2700 e24-resident x1on 1 # E24's pin2700 calibration reused: its N = 1 check (n1_thresholds.pin2700)
   fixed X1 pin2700 e24-resident 1200 1 x1on "${X1_ON[@]}"
   ;;
 anchor)
-  n=$(find "$SYS/devices/system/cpu" -maxdepth 1 -name 'cpu[0-9]*' | wc -l | tr -d ' ')
-  [ "$n" -gt 1 ] || rig_error - "no CPU to burn (cpu count $n under $SYS/devices/system/cpu)"
+  # cpu0's core (both hyper-threads) stays free; every other CPU gets a SCHED_IDLE burner (see the stage table)
+  free=$(cat "$SYS/devices/system/cpu/cpu0/topology/thread_siblings_list" 2>/dev/null)
+  [[ "$free" =~ ^[0-9]+([,-][0-9]+)*$ ]] || rig_error - "no cpu0 thread_siblings_list ('$free'): cpu0's core is the anchor's free one"
+  read -ra burn <<<"$(comm -23 <(find "$SYS/devices/system/cpu" -maxdepth 1 -name 'cpu[0-9]*' | sed 's|.*/cpu||' | sort) \
+    <(cpu_expand "$free" | sort) | sort -n | tr '\n' ' ')"
+  [ ${#burn[@]} -gt 0 ] || rig_error - "no CPU to burn outside cpu0's core ($free) under $SYS/devices/system/cpu"
+  list=$(printf '%s\n' "${burn[@]}" | cpu_ranges)
   kind=$(burner_kind)
   if [ "$kind" = stress-ng ]; then
-    $STRESS_NG --cpu $((n - 1)) --taskset "1-$((n - 1))" >"$OUT/anchor-burner.log" 2>&1 &
+    $CHRT -i 0 $STRESS_NG --cpu ${#burn[@]} --taskset "$list" >"$OUT/anchor-burner.log" 2>&1 &
     BURN+=($!)
   else
-    for k in $(seq 1 $((n - 1))); do
+    for k in "${burn[@]}"; do
       # shellcheck disable=SC2016 # the loop is the burner's own code
-      $TASKSET -c "$k" bash -c 'while :; do :; done' >>"$OUT/anchor-burner.log" 2>&1 &
+      $CHRT -i 0 $TASKSET -c "$k" bash -c 'while :; do :; done' >>"$OUT/anchor-burner.log" 2>&1 &
       BURN+=($!)
     done
   fi
-  echo "$kind ${#BURN[@]} CPUs (1-$((n - 1)))" >"$OUT/anchor-burner.txt"
-  say "- BURNERS $kind on CPUs 1-$((n - 1)) (${#BURN[@]} processes)"
+  echo "$kind ${#burn[@]} CPUs ($list) at SCHED_IDLE (chrt -i 0); cpu0's core ($free) unburned; the calibration" \
+    "not pinned to it (systemd-run units do not inherit the chain's affinity)" >"$OUT/anchor-burner.txt"
+  say "- BURNERS $kind SCHED_IDLE on CPUs $list (${#BURN[@]} processes); cpu0's core ($free) free"
   calibrate anchor e24-resident anchor
   burn_stop
   ;;
@@ -814,8 +855,9 @@ X2)
   MANIP=base
   ;;
 D)
-  for arm in "${ARMS[@]}"; do start_rung D "$arm" "${LADDER_D[@]}"; done # refused before any calibration
   for arm in "${ARMS[@]}"; do calibrate midduty "$arm" capped; done
+  sealed d_sealed || unsealed d_sealed # ruling R28: cells.D is written from those calibrations, then sealed
+  for arm in "${ARMS[@]}"; do start_rung D "$arm" "${LADDER_D[@]}"; done # refused before any rung
   for arm in "${ARMS[@]}"; do
     start_rung D "$arm" "${LADDER_D[@]}"
     climb D midduty "$arm" "$(resident_wu "$arm")" 2 d "$START" "${LADDER_D[@]}"

@@ -892,6 +892,19 @@ if [ -f "$RIG/sample.sh" ]; then
     "$(grep -c '^bash "\$HERE/sample.sh" "\$DIR/samples.jsonl" "\$launch_ts" "\$((WARMUP + WINDOW + 120))" &$' "$RIG/rung.sh")/$(grep -cE 'unset[^#]*E17C|export -n[^#]*E17C' "$RIG/rung.sh" "$RIG/lib.sh" | awk -F: '{s+=$NF} END{print s}')" "1/0"
 fi
 
+# sample.sh under E26=1 (experiments/e26-clock-cells/SPEC.md §9; final review Important 5): the e26-host arm's
+# command CPU, e15.slice/e15-host.slice's cpu.stat usage_usec; null while the slice does not exist; unset: unchanged.
+if [ -f "$RIG/sample.sh" ]; then
+  check "sample.sh E26=1, no e15-host.slice: host_slice_cpu_usec null, the line otherwise unchanged" \
+    "$(s17 E26=1)" "$base"',"host_slice_cpu_usec":null}'
+  mkdir -p "$TMP/fcg17/e15-host.slice"
+  printf 'usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n' >"$TMP/fcg17/e15-host.slice/cpu.stat"
+  check "sample.sh E26=1: host_slice_cpu_usec from e15-host.slice's cpu.stat" "$(s17 E26=1)" "$base"',"host_slice_cpu_usec":123456}'
+  check "sample.sh E26 unset: the line is byte-identical to the pre-E26 sampler's" "$(s17)" "$base}"
+  check "sample.sh E26=0 (anything but 1): unchanged" "$(s17 E26=0)" "$base}"
+  rm -rf "$TMP/fcg17/e15-host.slice"
+fi
+
 # sample.sh under E24=1 (experiments/e24-density-model/SPEC.md §3, §4.2): physical-core occupancy from the per-CPU
 # /proc/stat busy deltas and $E15_SYS thread_siblings_list. 4 CPUs as 2 cores (siblings 0,2 and 1,3); per core
 # lo = max of its threads' busy fractions, hi = min(1, their sum), each averaged over the cores; absent on the first

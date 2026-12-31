@@ -69,13 +69,15 @@ def test_report_leads_with_sealed_table_and_labels_unsealed(tmp_path, meas):
     assert heads[0] == R.SEALED_TITLE and heads[1] == R.UNSEALED_TITLE
     s = sections(md)
     sealed, unsealed = s[R.SEALED_TITLE], s[R.UNSEALED_TITLE]
-    for part in ("TA", "H", "X1"):
+    for part in ("TA", "X1"):
         assert re.search(r"^\| %s \|" % part, sealed, re.M), part
-    for part in ("TC", "D", "Cp", "X2"):
+    for part in ("H", "TC", "D", "Cp", "X2"):  # H's rungs wait for h_sealed (ruling R28)
         assert not re.search(r"^\| %s \|" % part, sealed, re.M), part
         assert re.search(r"^\| %s \| UNSEALED" % part, unsealed, re.M), part
     rows = [x for x in unsealed.splitlines() if x.startswith("| ") and not x.startswith("| part")]
     assert rows and all("UNSEALED" in x for x in rows)
+    md = report(tmp_path, TC.filled(("m_sealed", "full_sealed", "h_sealed")), meas)
+    assert re.search(r"^\| H \|", sections(md)[R.SEALED_TITLE], re.M)
     # with nothing sealed, the sealed table says so and every reading is labelled
     md = report(tmp_path, TC.template(), meas)
     s = sections(md)
@@ -163,6 +165,38 @@ def test_capacity_reads_the_library_the_rig_replayed():
                 dict(pin, library_sha256=METAL_SHA)):
         with pytest.raises(ValueError, match="library_sha256"):
             R.cpu_shares(bad)
+
+
+def test_cpu_split_section(tmp_path, meas):
+    """Final review Important 5 (SPEC §9): CPU per completed call and per session-second from the cgroups, the guest
+    share of the VM processes' CPU from threadcpu.jsonl (a ratio only, ruling R18), the sampler's own CPU, and the
+    e26-host arm's command CPU from e15-host.slice."""
+    r = meas["ladders"]["D"]["e24-resident"]["readings"][384]["cpu"]
+    # mini: the worker slice at 384 / 100 = 3.84 cores; 24 completed calls per seed in the 100 s window
+    assert r["cores"] == pytest.approx(3.84, rel=1e-6)
+    assert r["per_call_s"] == pytest.approx(3.84 * 100 / 24, rel=1e-6)
+    assert r["per_session_s"] == pytest.approx(0.01, rel=1e-6)
+    assert r["guest_share"] == pytest.approx(0.75) and r["sampler_s"] == pytest.approx(0.75)
+    assert r["cmd_cores"] is None
+    h = meas["ladders"]["H"]["e26-host"]["readings"][256]["cpu"]
+    # e26-host: the worker 256 / 1000 cores plus its commands' 256 / 200 (e15-host.slice, its counter restarted once)
+    assert h["cmd_cores"] == pytest.approx(256 / 200.0, rel=1e-6)
+    assert h["cores"] == pytest.approx(256 / 1000.0 + 256 / 200.0, rel=1e-6)
+    assert h["cmd_per_call_s"] == pytest.approx(256 / 200.0 * 100 / 24, rel=1e-6)
+    assert h["guest_share"] is None and h["sampler_s"] is None
+    md = report(tmp_path, TC.filled(), meas)
+    s = sections(md)[R.CPU_TITLE]
+    row = [x for x in s.splitlines() if x.startswith("| D | e24-resident | 384 |")]
+    assert row and "3.84" in row[0] and "%.2f" % (3.84 * 100 / 24) in row[0] and "0.0100" in row[0], row
+    assert "75%" in row[0] and "0.75" in row[0], row
+    hrow = [x for x in s.splitlines() if x.startswith("| H | e26-host | 256 |")]
+    assert hrow and "%.2f" % (256 / 200.0 * 100 / 24) in hrow[0], hrow
+    for want in ("e15-host.slice", "guest", "ratio", "sampler"):
+        assert want in s, want
+    # the counter reader: positive steps, a drop or a gap read as the counter restarting
+    assert R.counter_s([{"t": 0, "k": 1e6}, {"t": 1, "k": 3e6}, {"t": 2, "k": 1e6}, {"t": 3, "k": None},
+                        {"t": 4, "k": 2e6}], "k") == pytest.approx(2 + 1 + 2)
+    assert R.counter_s([{"t": 0, "k": None}, {"t": 1}], "k") is None
 
 
 def test_p95_ms_per_class_table(tmp_path, meas):

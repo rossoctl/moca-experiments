@@ -43,6 +43,8 @@ echo 2400000 >"$CPU/cpu0/cpufreq/base_frequency"
 echo 0 >"$CPU/intel_pstate/no_turbo"
 echo intel_idle >"$CPU/cpuidle/current_driver"
 echo 1 >"$CPU/smt/active"
+mkdir -p "$CPU/cpu0/topology"
+echo 0,48 >"$CPU/cpu0/topology/thread_siblings_list" # cpu0's core: the anchor leaves both threads free
 # fresh: the shipped host (switch.test.sh's): policy N scaling 800000-3800000 (policy1 1000000-3500000), SMT on, every
 # cpuidle state enabled, no switch record.
 fresh() {
@@ -229,6 +231,12 @@ S
 cat >"$T/baseline" <<'S'
 #!/usr/bin/env bash
 echo "baseline $1 $2 E26=${E26:-}" >>"$STUB_CALLS"
+# the anchor: block until BURN_WAIT burners are up (one line each on $BURN_UP; opened read-write, so no EOF between)
+if [ "$1" = anchor ] && [ -n "${BURN_WAIT:-}" ]; then
+  exec 3<>"$BURN_UP"
+  for _ in $(seq 1 "$BURN_WAIT"); do read -r -u3 _; done
+  exec 3<&-
+fi
 d=$E26_RUNS/$1/$2
 mkdir -p "$d/N1"
 printf '{"runs": [{"dir": "/srv/e15/runs/%s/%s/N1-s1"}], "evaluable": [], "skipped": [], "probe_runs": [{"dir": "/srv/e15/runs/%s/%s/N1-probe-build"}], "class_medians": {"build": 100, "read": 10}, "global_median_ms": 20}\n' "$1" "$2" "$1" "$2" >"$d/N1/baseline.json"
@@ -280,12 +288,37 @@ snap() { printf '{"cpus": {"cpu0": {"online": 1, "states": {"state0": {"name": "
 snap 0 0 0 0 >"$2/cpuidle-start.json"
 case "$(basename "$2")" in *deep) snap 0 0 0 1000 ;; *) snap 0 1000 1000 0 ;; esac >"$2/cpuidle-end.json"
 S
-# taskset (the anchor's fallback burners): logs, then blocks on a FIFO no one writes, until killed.
+# taskset (the anchor's fallback burners): logs, says it is up on $BURN_UP (the anchor's baseline stub waits for
+# BURN_WAIT of those lines, so every burner has logged before the calibration ends), then blocks on a FIFO no one
+# writes, until killed.
 cat >"$T/taskset" <<'S'
 #!/usr/bin/env bash
 echo "taskset $1 $2" >>"$STUB_CALLS"
 echo $$ >>"$BURN_PIDS"
+echo up >"$BURN_UP"
 exec cat "$BURN_FIFO"
+S
+# chrt (the anchor's SCHED_IDLE): logs its policy, then runs the burner in its place (one pid: the kill reaches it).
+cat >"$T/chrt" <<'S'
+#!/usr/bin/env bash
+echo "chrt $1 $2 ${3##*/}" >>"$STUB_CALLS"
+shift 2
+exec "$@"
+S
+# stress-ng (the anchor's burner when present): logs, then blocks on the FIFO until killed.
+cat >"$T/stress-ng" <<'S'
+#!/usr/bin/env bash
+echo "stress-ng $*" >>"$STUB_CALLS"
+echo $$ >>"$BURN_PIDS"
+echo up >"$BURN_UP"
+exec cat "$BURN_FIFO"
+S
+# check_predictions.py (the guard's whole-file check): valid, unless CHECKP_FAIL=1.
+cat >"$T/checkp" <<'S'
+#!/usr/bin/env bash
+echo "checkp $*" >>"$STUB_CALLS"
+[ "${CHECKP_FAIL:-}" != 1 ] || { echo "M.sha256: predictions-M.json has changed since its seal"; echo "$1: 1 error(s)" >&2; exit 1; }
+echo "$1: valid" >&2
 S
 E15R=$(cd "$RIG/../../e15-session-density/rig" && pwd)
 mkdir -p "$T/e15-rig-test.root"
@@ -305,9 +338,9 @@ echo '{"band": [0.03, 0.05], "sessions": 412}' >"$T/root/corpora/midduty/band.js
 echo 'exit 1' >>"$T/mdelta"
 # shellcheck disable=SC2016 # the stub's body, expanded when it runs
 printf '#!/usr/bin/env bash\necho "sudo $*" >>"$STUB_CALLS"\nexit 1\n' >"$T/path/sudo"
-chmod +x "$T"/turbo "$T"/smt "$T"/cstates "$T"/rung "$T"/judge "$T"/baseline "$T"/classprobe "$T"/cap "$T"/c1e "$T"/cstate \
+chmod +x "$T"/chrt "$T"/stress-ng "$T"/checkp "$T"/turbo "$T"/smt "$T"/cstates "$T"/rung "$T"/judge "$T"/baseline "$T"/classprobe "$T"/cap "$T"/c1e "$T"/cstate \
   "$T"/taskset "$T"/slice-stop "$T"/setup "$T"/mdelta "$T"/apt-mark "$T"/df "$T"/midduty "$T"/hostlive "$T"/path/sudo
-mkfifo "$T/burn.fifo"
+mkfifo "$T/burn.fifo" "$T/burn.up"
 for f in calls rscen ascen jscen xscen dscen cscen mscen pscen burn.pids; do : >"$T/$f"; done
 for b in microvm-worker-e24 null-responder-e24 e15-driver-e24 e26-worker; do echo "$b v1" >"$T/bin/$b"; done
 python3 "$E24R/chainlib.py" sha-write "$T/e24out/binaries.sha256" "$T/bin/microvm-worker-e24" "$T/bin/null-responder-e24" "$T/bin/e15-driver-e24"
@@ -322,16 +355,17 @@ mkdir -p "$T/runs/pin2700/e24-resident/N1"
 echo '{"class_medians": {"build": 100, "read": 10}, "global_median_ms": 20}' >"$T/runs/pin2700/e24-resident/N1/baseline.json"
 e24live() { for a in e24-resident e24-sbx e24-lease; do echo full >"$T/e24out/baseline-default-$a.live"; echo capped >"$T/e24out/baseline-lowduty-$a.live"; done; echo pinned >"$T/e24out/baseline-pin2700-e24-resident.live"; }
 e24live
-# pred M FULL CAPPED CPRIME: the fake predictions.json (Task 9's flags; cells' ranges for the start rungs; the N = 1
-# threshold table).
+# pred M FULL CAPPED CPRIME [H D]: the fake predictions.json (Task 9's flags, R28's h_sealed and d_sealed, default
+# true; cells' ranges for the start rungs; the N = 1 threshold table).
 pred() {
   cat >"$T/pred.json" <<J
-{"m_sealed": $1, "full_sealed": $2, "capped_sealed": $3, "cprime_sealed": $4,
+{"m_sealed": $1, "full_sealed": $2, "capped_sealed": $3, "cprime_sealed": $4, "h_sealed": ${5:-true}, "d_sealed": ${6:-true},
  "cells": {"H": {"e26-host": {"range": [192, 224]}},
            "D": {"e24-resident": {"range": [384, 448]}, "e24-sbx": {"range": [320, 384]}, "e24-lease": {"range": [384, 448]}},
            "Cp": {"e24-resident": {"range": [1280, 1536]}, "e24-sbx": {"range": [2048, 2560]}, "e24-lease": {"range": [2048, 2560]}}},
  "n1_thresholds": {"default": {"e24-resident": {"build": 50, "read": 5}, "e24-sbx": {"build": 50, "read": 5}, "e24-lease": {"build": 50, "read": 5}},
-                   "lowduty": {"e24-resident": {"build": 50, "read": 5}, "e24-sbx": {"build": 50, "read": 5}, "e24-lease": {"build": 50, "read": 5}}}}
+                   "lowduty": {"e24-resident": {"build": 50, "read": 5}, "e24-sbx": {"build": 50, "read": 5}, "e24-lease": {"build": 50, "read": 5}},
+                   "pin2700": {"e24-resident": {"build": 50, "read": 5}, "e24-sbx": {"build": 50, "read": 5}, "e24-lease": {"build": 50, "read": 5}}}}
 J
 }
 pred true true true true
@@ -340,11 +374,11 @@ run() {
   env PATH="$T/path:$PATH" STUB_CALLS="$T/calls" POL_DIR="$POL" REAL_TURBO="$E24R/turbo.sh" REAL_SMT="$RIG/smt.sh" \
     REAL_CSTATES="$RIG/cstates.sh" VERDICT_DIR="$RIG/../analysis" RSCEN="$T/rscen" ASCEN="$T/ascen" JSCEN="$T/jscen" \
     XSCEN="$T/xscen" DSCEN="$T/dscen" CSCEN="$T/cscen" MSCEN="$T/mscen" PSCEN="$T/pscen" BURN_PIDS="$T/burn.pids" \
-    BURN_FIFO="$T/burn.fifo" E24_SYS="$T/sys" E24_PROC="$T/proc" E24_MANIFEST="$T/state/manifest.md" E24_STATE_DIR="$T/state" \
-    E26_OUT="$T/out" E26_E24_OUT="$T/e24out" E26_BIN="$T/bin" E26_RUNS="$T/runs" E26_ROOT="$T/root" E26_PREDICTIONS="$T/pred.json" \
+    BURN_FIFO="$T/burn.fifo" BURN_UP="$T/burn.up" E24_SYS="$T/sys" E24_PROC="$T/proc" E24_MANIFEST="$T/state/manifest.md" E24_STATE_DIR="$T/state" \
+    E26_OUT="$T/out" E26_E24_OUT="$T/e24out" E26_BIN="$T/bin" E26_RUNS="$T/runs" E26_ROOT="$T/root" E26_PREDICTIONS="${PRED_FILE:-$T/pred.json}" \
     E26_RUNG="$T/rung" E26_BASELINE="$T/baseline" E26_CLASSPROBE="$T/classprobe" E26_SETUP="$T/setup" E26_JUDGE="$T/judge" \
     E26_VERDICT="python3 $T/verdict.py" E26_SMT="$T/smt" E26_CSTATES="$T/cstates" E26_CSTATE="$T/cstate" E26_C1E="$T/c1e" \
-    E26_TURBO="$T/turbo" E26_CAP="$T/cap" E26_MEASURED_DELTA="$T/mdelta" E26_SLICE_STOP="$T/slice-stop" E26_STRESS_NG= \
+    E26_TURBO="$T/turbo" E26_CAP="$T/cap" E26_CHRT="$T/chrt" E26_CHECK_PREDICTIONS="${CHECKP_REAL:-$T/checkp}" E26_MEASURED_DELTA="$T/mdelta" E26_SLICE_STOP="$T/slice-stop" E26_STRESS_NG="${SNG:-}" \
     E26_PINCHECK="$T/pincheck" E26_TASKSET="$T/taskset" E26_MIDDUTY="$T/midduty" E26_APT_MARK="$T/apt-mark" E26_DF="$T/df" E26_HOST_LIVE_TEST="$T/hostlive" \
     bash "$CHAIN" "$@"
 }
@@ -416,7 +450,8 @@ echo "seals"
 # unsealed parts: exit 6 before anything runs (a flag false, or missing: no predictions.json at all)
 for c in "TA false true true true m_sealed" "TA true false true true full_sealed" "H true false true true full_sealed" \
   "X1 true false true true full_sealed" "TC true true false true capped_sealed" "X2 true true false true capped_sealed" \
-  "D false true true true m_sealed" "D true true false true capped_sealed" "Cp false true true true m_sealed"; do
+  "D false true true true m_sealed" "D true true false true capped_sealed" "Cp false true true true m_sealed" \
+  "anchor false true true true m_sealed" "Cp-smoke false true true true m_sealed"; do
   read -r s m f k p key <<<"$c"
   reset
   bins_sha
@@ -432,12 +467,69 @@ mv "$T/pred.json" "$T/pred.keep"
 out=$(run TA 2>&1)
 check "no predictions.json at all: unsealed (exit 6)" "$?/$(calls_of rung classprobe)" "6/"
 mv "$T/pred.keep" "$T/pred.json"
+pred true true true true
+# check_predictions.py in the seal guard: a file that does not pass (a sealed M changed since its seal) refuses
+got=""
+for s in "${STAGES[@]}"; do
+  reset
+  bins_sha
+  CHECKP_FAIL=1 run "$s" >"$T/o" 2>&1
+  got+="$s:$?:$(grep -c 'REFUSED: check_predictions.py .* does not pass: M.sha256' "$T/o") "
+done
+check "every stage but bringup refuses when check_predictions.py fails (exit 6, nothing run, host shipped)" \
+  "$got/$(calls_of rung baseline classprobe turbo smt cstates)/$(host_state)" \
+  "bringup:0:0 TA:6:1 H:6:1 X1:6:1 anchor:6:1 TC:6:1 X2:6:1 D:6:1 Cp-smoke:6:1 Cp:6:1 /$(calls_of rung baseline classprobe turbo smt cstates)/on/0/0/0"
+check "bringup never reads predictions.json; the other stages check it once" \
+  "$(grep -c '^checkp' "$T/calls")" "1"
+# the real check_predictions.py on a predictions.json sealed at m_sealed: passes, then refuses once M's file changed
+reset
+bins_sha
+cp "$RIG/../analysis/testdata/e26-mini/predictions-M.json" "$T/M.json"
+python3 - "$RIG/../predictions.json" "$T/M.json" "$T/pred-real.json" <<'P'
+import hashlib, json, sys
+d = json.load(open(sys.argv[1]))
+d["m_sealed"] = True
+d["M"]["file"], d["M"]["sha256"] = sys.argv[2], hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
+json.dump(d, open(sys.argv[3], "w"))
+P
+real="python3 $RIG/../analysis/check_predictions.py"
+out=$(CHECKP_REAL="$real" PRED_FILE="$T/pred-real.json" run anchor 2>&1)
+check "anchor with the real check_predictions.py on a file sealed at m_sealed: runs (exit 0)" "$?/$(calls_of baseline)" \
+  "0/baseline anchor e24-resident E26=1;"
+reset
+bins_sha
+echo " " >>"$T/M.json"
+out=$(CHECKP_REAL="$real" PRED_FILE="$T/pred-real.json" run anchor 2>&1)
+check "the real check_predictions.py: M's file changed after m_sealed refuses (exit 6, nothing run)" \
+  "$?/$(grep -c 'REFUSED: check_predictions.py .* does not pass: M.sha256: .* has changed since its seal' <<<"$out")/$(calls_of baseline rung)" "6/1/"
+reset
+bins_sha
 pred true true true false
 out=$(run Cp 2>&1)
 check "Cp refuses measured rungs before cprime_sealed: calibrations at the pin, then exit 6, no rung, the pin released" \
   "$?/$(calls_of baseline rung)/$(grep -c 'is not "cprime_sealed": true' <<<"$out")/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)/$([ -e "$T/out/HALT" ] && echo HALT)" \
   "6/baseline lowduty-pin2700 e24-resident E26=1;baseline lowduty-pin2700 e24-sbx E26=1;baseline lowduty-pin2700 e24-lease E26=1;/1/on/0/0/0/shipped/"
 check "Cp: every calibration seed and probe guard-checked at the pin" "$(grep -c 'judge lowduty-pin2700/.*--guard-only' "$T/calls")" "6"
+# ruling R28: H and D seal their hand-written cells after their calibrations, as Cp does
+reset
+bins_sha
+pred true true true true false true
+out=$(run H 2>&1)
+check "H refuses measured rungs before h_sealed: the calibration runs, then exit 6, no rung, no HALT" \
+  "$?/$(calls_of baseline rung)/$(grep -c 'is not "h_sealed": true' <<<"$out")/$([ -e "$T/out/HALT" ] && echo HALT)/$(cat "$T/out/baseline-default-e26-host.live")" \
+  "6/baseline default e26-host E26=1;/1//full"
+pred true true true true true true
+: >"$T/calls"
+out=$(run H 2>&1)
+check "H after h_sealed: the calibration reused (live), then its rungs" "$?/$(calls_of baseline)/$(rungs | cut -d';' -f1)" \
+  "0//e26-host 128 tag=h wu=1200 km=1"
+reset
+bins_sha
+pred true true true true true false
+out=$(run D 2>&1)
+check "D refuses measured rungs before d_sealed: the three calibrations run, then exit 6, no rung, no HALT" \
+  "$?/$(calls_of baseline rung)/$(grep -c 'is not "d_sealed": true' <<<"$out")/$([ -e "$T/out/HALT" ] && echo HALT)" \
+  "6/baseline midduty e24-resident E26=1;baseline midduty e24-sbx E26=1;baseline midduty e24-lease E26=1;/1/"
 pred true true true true
 
 fi
@@ -556,6 +648,15 @@ check "X1: every rung's busy clock checked (infolib.py clock, 2700 MHz)" \
 check "X1: the SMT-off calibration's runs clock-checked at the pin" "$(grep -c '^clock .* 2700.0 MHz ok' "$T/out/X1-cal-pin2700-smtoff-e24-resident.log")" "2"
 check "X1: the policy check after the SMT-on switch and at the restore (all 96)" \
   "$(grep -c 'POLICIES .*: all 96 back at the snapshot' <<<"$out")" "2"
+check "X1: one N = 1 check rung at pin2700 after the second pin, before the SMT-on rungs, its probes guard-checked" \
+  "$(calls_of classprobe)/$(awk '/^turbo pin/{p++} /^classprobe/{c=p} /^rung .* tag=x1on/ && !r {r=NR} /^classprobe/{cl=NR} END{print c, (cl < r)}' "$T/calls")/$(grep -c 'judge pin2700/e24-resident/N1-x1on-check-.* --guard-only' "$T/calls")" \
+  "classprobe pin2700 e24-resident tag=x1on-check;/2 1/2"
+reset
+bins_sha
+echo "e24-resident x1on-check build 180" >"$T/pscen"
+out=$(run X1 2>&1)
+check "X1: the SMT-on check rung beyond n1_thresholds.pin2700 halts (exit 4), no SMT-on rung, the host restored" \
+  "$?/$(grep -c 'e24-resident .* N=1 check beyond its threshold' "$T/out/HALT")/$(rungs x1on)/$(host_state)" "4/1//on/0/0/0"
 reset
 bins_sha
 echo "e24-resident 448 2 x1off-s2 1" >"$T/xscen"
@@ -626,14 +727,17 @@ if want anchor; then
 echo "anchor"
 reset
 bins_sha
-out=$(run anchor 2>&1)
+out=$(BURN_WAIT=94 run anchor 2>&1)
 rc=$?
 alive=0
 while read -r p; do kill -0 "$p" 2>/dev/null && alive=$((alive + 1)); done <"$T/burn.pids"
-# (a burner the chain kills before its stub ran writes no pid: the count of pids is not checked)
-check "anchor: without stress-ng, one taskset busy loop per CPU 1-95 during the calibration, all killed after" \
-  "$rc/$(grep -c 'BURNERS taskset on CPUs 1-95 (95 processes)' <<<"$out")/$(grep -c 'BURNERS stopped (95)' <<<"$out")/$alive/$(cat "$T/out/anchor-burner.txt")" \
-  "0/1/1/0/taskset 95 CPUs (1-95)"
+check "anchor: without stress-ng, one SCHED_IDLE taskset busy loop per CPU outside cpu0's core (0,48), all killed after" \
+  "$rc/$(grep -c "BURNERS taskset SCHED_IDLE on CPUs 1-47,49-95 (94 processes); cpu0's core (0,48) free" <<<"$out")/$(grep -c 'BURNERS stopped (94)' <<<"$out")/$alive" \
+  "0/1/1/0"
+check "anchor: every burner under chrt -i 0, none on cpu0 or cpu48" \
+  "$(grep -c '^chrt -i 0 taskset$' "$T/calls")/$(grep -c '^taskset -c \(0\|48\)$' "$T/calls")/$(grep -c '^taskset -c ' "$T/calls")" "94/0/94"
+check "anchor: anchor-burner.txt records the burner, its CPUs, SCHED_IDLE and the free core" "$(cat "$T/out/anchor-burner.txt")" \
+  "taskset 94 CPUs (1-47,49-95) at SCHED_IDLE (chrt -i 0); cpu0's core (0,48) unburned; the calibration not pinned to it (systemd-run units do not inherit the chain's affinity)"
 check "anchor: the calibration at point anchor (cell A's default calibration untouched)" "$(calls_of baseline)" \
   "baseline anchor e24-resident E26=1;"
 reset
@@ -642,7 +746,16 @@ out=$(BASELINE_FAIL="anchor e24-resident" run anchor 2>&1)
 rc=$?
 alive=0
 while read -r p; do kill -0 "$p" 2>/dev/null && alive=$((alive + 1)); done <"$T/burn.pids"
-check "anchor: a failed calibration halts and the trap kills every burner" "$rc/$alive/$(grep -c 'BURNERS stopped (95)' <<<"$out")" "1/0/1"
+check "anchor: a failed calibration halts and the trap kills every burner" "$rc/$alive/$(grep -c 'BURNERS stopped (94)' <<<"$out")" "1/0/1"
+reset
+bins_sha
+out=$(BURN_WAIT=1 SNG="$T/stress-ng" run anchor 2>&1)
+rc=$?
+alive=0
+while read -r p; do kill -0 "$p" 2>/dev/null && alive=$((alive + 1)); done <"$T/burn.pids"
+check "anchor with stress-ng: one SCHED_IDLE stress-ng on the CPUs outside cpu0's core, killed after" \
+  "$rc/$(calls_of chrt stress-ng)/$alive/$(cut -d' ' -f1-4 "$T/out/anchor-burner.txt")" \
+  "0/chrt -i 0 stress-ng;stress-ng --cpu 94 --taskset 1-47,49-95;/0/stress-ng 94 CPUs (1-47,49-95)"
 
 fi
 if want X2; then
@@ -700,8 +813,9 @@ import json, sys
 d = json.load(open(sys.argv[1])); del d["cells"]["D"]["e24-lease"]; json.dump(d, open(sys.argv[1], "w"))
 P
 out=$(run D 2>&1)
-check "D refuses a missing start range before any calibration, the reason logged" \
-  "$?/$(calls_of baseline)/$(grep -c 'REFUSED: no start rung .*cells.D.e24-lease.range.*no cells.D.e24-lease.range' <<<"$out")" "2//1"
+check "D refuses a missing start range after its calibrations (written from them, R28), before any rung, the reason logged" \
+  "$?/$(calls_of baseline rung)/$(grep -c 'REFUSED: no start rung .*cells.D.e24-lease.range.*no cells.D.e24-lease.range' <<<"$out")" \
+  "2/baseline midduty e24-resident E26=1;baseline midduty e24-sbx E26=1;baseline midduty e24-lease E26=1;/1"
 pred true true true true
 reset
 bins_sha

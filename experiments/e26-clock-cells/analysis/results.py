@@ -17,6 +17,9 @@ measure(RUNS) gives the measured dict that check_predictions.score_part scores; 
   Unsealed readings   the same table for the parts whose seal flag is false, every row marked UNSEALED
   Scorecard           M, the hand-written set, T, H, X1, X2 (check_predictions.scorecard: unsealed units refused)
   Capacity            calls/s and work-core-seconds per second at each N_max end and at N* (SPEC §9)
+  CPU                 per rung: the arm's cgroup CPU per completed call and per session-second, the e26-host
+                      commands' (e15-host.slice), the guest share of the VM processes' CPU (a ratio, ruling R18) and
+                      the per-thread sampler's own CPU (SPEC §9)
   p95 added latency per class, ms; Rungs (every rung, with E24's per-seed verdict and the call bootstrap as
   information); Information: the all-core anchor's re-judging of cell A's and D's resident rungs (SPEC §11)
   Figures             fig-<PART>.png (matplotlib, figures only: skipped with a note when it is not installed)
@@ -59,6 +62,7 @@ UNSEALED_TITLE = "Unsealed readings (labelled UNSEALED: not results)"
 SCORE_TITLE = "Scorecard"
 CAPACITY_TITLE = "Capacity at N_max and N* (SPEC §9)"
 CLASS_TITLE = "p95 added latency per class, ms (SPEC §9)"
+CPU_TITLE = "CPU per completed call and per session-second (SPEC §9)"
 RUNGS_TITLE = "Rungs"
 METHOD_TITLE = "How to read this report"
 INFO_PREFIX = "Information (not sealed): "
@@ -138,12 +142,72 @@ def _capacity(calls, params, shares):
     return len(ok) / win, work / win
 
 
+CPU_KEYS = ("cores", "per_call_s", "per_session_s", "cmd_cores", "cmd_per_call_s", "guest_share", "sampler_s")
+
+
+def counter_s(rows, key):
+    """Seconds of CPU from a cumulative cgroup usage_usec column over rows (in order): the first number is the
+    baseline, each later step adds its rise; a drop, or a number after a gap (null or missing: the cgroup was not
+    there), is the counter restarting (systemd removed and recreated the cgroup), so it adds the new value. None when
+    no row has a number."""
+    tot, prev, started, seen = 0.0, None, False, False
+    for r in rows:
+        v = r.get(key)
+        num = isinstance(v, (int, float)) and not isinstance(v, bool)
+        seen = seen or num
+        if not started:
+            started, prev = True, v if num else None
+            continue
+        if not num:
+            prev = None
+            continue
+        tot += v - prev if prev is not None and v >= prev else v
+        prev = v
+    return tot / 1e6 if seen else None
+
+
+def _cpu_split(d, n, params, calls):
+    """SPEC §9's CPU figures of one seed: the arm's cgroup CPU over the window (the worker slice, e15-vms.slice:
+    the worker and its VMs; for e26-host also e15-host.slice, its commands' scopes) as cores, per completed call and
+    per session-second; the commands' share alone (e26-host); the guest share of the VM processes' CPU
+    (cstates.thread_split: a ratio only, ruling R18); the sampler's own CPU (threadcpu.sh, cumulative)."""
+    out = dict.fromkeys(CPU_KEYS)
+    try:
+        samples = judge._read_jsonl(judge._samples_path(d))
+        lo, hi = params["warmup_s"], params["warmup_s"] + params["window_s"]
+        rows = [x for x in samples if x.get("t") is not None and lo <= float(x["t"]) <= hi]
+    except (judge.RigError, OSError, ValueError, KeyError, TypeError):
+        rows = []
+    span = float(rows[-1]["t"]) - float(rows[0]["t"]) if len(rows) >= 2 else 0.0
+    ok = len(holds.window_ok_calls(calls))
+    win = float(params.get("window_s") or 0)
+    if span > 0:
+        arm, cmd = counter_s(rows, "slice_cpu_usec"), counter_s(rows, "host_slice_cpu_usec")
+        if arm is not None or cmd is not None:
+            out["cores"] = ((arm or 0.0) + (cmd or 0.0)) / span
+            out["per_session_s"] = out["cores"] / n if n else None
+            out["per_call_s"] = out["cores"] * win / ok if ok else None
+        if cmd is not None:
+            out["cmd_cores"] = cmd / span
+            out["cmd_per_call_s"] = out["cmd_cores"] * win / ok if ok else None
+    tc = os.path.join(d, "threadcpu.jsonl")
+    if os.path.isfile(tc):
+        try:
+            ts = cstates.thread_split(tc)
+        except (OSError, ValueError, KeyError, TypeError):
+            ts = {}
+        g, v = ts.get("guest_s"), ts.get("vmm_s")
+        out["guest_share"] = g / (g + v) if g is not None and v is not None and g + v > 0 else None
+        out["sampler_s"] = ts.get("sampler_s")
+    return out
+
+
 def rung_summary(runs, n, rd, base_khz):
     """One rung's figures from verdict.collect's reading rd (its counted dirs pooled)."""
     dirs = rd.get("dirs") or []
     seed_calls, _, _ = V.rung_inputs(dirs)
     cl = rd.get("cluster") or {}
-    rows, e24, clocks, perf, caps = [], [], [], [], []
+    rows, e24, clocks, perf, caps, cpus = [], [], [], [], [], []
     for d in dirs:
         v = judge._read_json(os.path.join(d, judge.VERDICT))
         lab = v.get("label")
@@ -156,6 +220,7 @@ def rung_summary(runs, n, rd, base_khz):
         perf.append(_perf_window(d))
         params = judge._read_json(os.path.join(d, "params.json"))
         caps.append(_capacity(seed_calls[seed], params, cpu_shares(params)))
+        cpus.append(_cpu_split(d, n, params, seed_calls[seed]))
     ok = [c for s in sorted(seed_calls) for c in holds.window_ok_calls(seed_calls[s])]
     by = {}
     for c in ok:
@@ -181,6 +246,7 @@ def rung_summary(runs, n, rd, base_khz):
         "llc_misses_per_s": _med([_perf_mean(p, "llc_misses_per_s") for p in perf]),
         "mem_read_mib_s": _med([_perf_mean(p, "mem_read_mib_s") for p in perf]),
         "calls_s": _mean([c[0] for c in caps]), "work_cores": _mean([c[1] for c in caps]),
+        "cpu": {k: _mean([c[k] for c in cpus]) for k in CPU_KEYS},
         "class_p95_ms": {k: holds.percentile(v, 95) for k, v in by.items()},
         "subsec_p95_ms": holds.percentile(sub, 95) if sub else None,
     }
@@ -542,7 +608,10 @@ def _sc_h(x, pred):
                  rows)
     if x.get("mde"):
         out += ["Minimum detectable effect: " + x["mde"], ""]
-    out += ["Hand-written H cell:", ""] + _hand_table(x["cell"], "H")
+    if isinstance(x["cell"], dict):  # ruling R28: the hand cell is sealed by h_sealed
+        out += ["Hand-written H cell: unsealed (%s false)" % x["cell"]["unsealed"], ""]
+    else:
+        out += ["Hand-written H cell:", ""] + _hand_table(x["cell"], "H")
     return out
 
 
@@ -625,6 +694,26 @@ def _all_rungs(meas):
 
 def _part_of(key):
     return key if key in CP.PARTS else CP.FIXED[key]["part"]
+
+
+def cpu_section(pred, meas):
+    rows = []
+    for key, arm, n, r in _all_rungs(meas):
+        c = r.get("cpu") or {}
+        rows.append([key + _unsealed_tag(pred, _part_of(key)), arm, str(n), ",".join(map(str, r["seeds"])),
+                     f(c.get("cores")), f(c.get("per_call_s")), f(c.get("per_session_s"), "%.4f"),
+                     f(c.get("cmd_per_call_s")), f(None if c.get("guest_share") is None else 100 * c["guest_share"],
+                                                   "%.0f%%"), f(c.get("sampler_s"))])
+    return (["The arm's CPU from its cgroups' cpu.stat usage_usec over the window: the worker slice (e15-vms.slice: "
+             "the worker and its VMs; the relay and the null responder are not counted), and for e26-host also "
+             "e15-host.slice (its commands' scopes, also shown alone). Cores: CPU-seconds per second; per completed "
+             "call: those cores x the window ÷ the window's completed calls; per session-second: cores ÷ N; each the "
+             "mean over the rung's seeds. Guest share: the VMs' vCPU threads (fc_vcpu) over the VM processes' CPU, "
+             "from threadcpu.sh's per-thread sample of 32 VMs (a ratio only, ruling R18: the totals are since each "
+             "VM's boot); the rest is the VMM, and the worker is outside it. Sampler: threadcpu.sh's own CPU "
+             "(itself and its children) over the rung, seconds.", ""] +
+            table(["part", "arm", "N", "seeds", "cgroup cores", "CPU s per completed call", "CPU s per session-second",
+                   "commands' CPU s per call (e15-host.slice)", "guest share of VM CPU", "sampler CPU s"], rows))
 
 
 def class_section(pred, meas):
@@ -751,6 +840,7 @@ def report(pred, meas, figs=None):
     card = CP.scorecard(pred, meas)
     md += ["## " + SCORE_TITLE, ""] + score_section(card, pred)
     md += ["## " + CAPACITY_TITLE, ""] + capacity_section(pred, meas)
+    md += ["## " + CPU_TITLE, ""] + cpu_section(pred, meas)
     md += ["## " + CLASS_TITLE, ""] + class_section(pred, meas)
     md += ["## " + RUNGS_TITLE, ""] + rungs_section(pred, meas)
     md += ["## " + ANCHOR_TITLE, ""] + anchor_section(meas)
