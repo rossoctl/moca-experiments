@@ -8,8 +8,8 @@ E24's check_predictions.py is the model. The file (rig/chain.sh reads the six fl
 n1_thresholds[POINT][ARM][CLASS] through E24's chainlib.py and chain26.py):
 
     {"m_sealed", "full_sealed", "capped_sealed", "cprime_sealed", "h_sealed", "d_sealed": bool,
-     "M": {"file", "sha256", "extensions": {"H"|"X1off": {"file", "sha256"}}, "scored_on", "not_scored_on",
-           "arm_names"},                                                      model M (SPEC §7), by reference (R26)
+     "M": {"file", "sha256", "extensions": {"H"|"X1off": {"file", "sha256"}}, "scored_on", "not_scored_on"},
+                                                                              model M (SPEC §7), by reference (R26)
      "cells": {"H"|"D"|"Cp": {ARM: {"range": [lo, hi], "n_star": N, "label"}}},   the hand-written set (§10)
      "Cp_q1": {"resident_first_fail_memory_host": bool, "order": [ARM x 3]},     C′'s Q1 (§6.1)
      "T": {...T1, T2, T3...}, "H": {"readings": {VM ARM: H1|H2|H3}, "mde"}, "X1": {...}, "X2": {...},
@@ -37,6 +37,7 @@ step below the ladder; a measured range with no labelled rung is censored, its s
 with no label (ruling R27: none from E24's verdicts or label.py) scores its label tests "not tested".
 """
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -102,6 +103,25 @@ N1_POINT = {"full_sealed": ("default", "pin2700"), "capped_sealed": ("lowduty",)
 EQUIVALENT, A_AHEAD, B_AHEAD, INCONCLUSIVE = "equivalent", "a_ahead", "b_ahead", "inconclusive"  # cluster.py's
 HOLDS, FAILS, NOT_TESTED = "holds", "fails", "not tested"
 X2_FALSIFIED = "the C-state explanation is falsified"  # SPEC §6.4: X2a fails with the manipulation check passed
+
+
+def _planned_aliases():
+    """clock-model/planned.py's ARM_ALIASES (M's arm name -> the measured arm), loaded by path."""
+    spec = importlib.util.spec_from_file_location("e26_clock_model_planned",
+                                                  os.path.join(HERE, "clock-model", "planned.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ARM_ALIASES
+
+
+# Review 5106278072: which of M's predictions each measured arm is scored against. Fixed here, in code, as the inverse
+# of planned.ARM_ALIASES plus the host arm, never read from predictions.json (whose sha256 does not cover it): a
+# predictions.json that carries M.arm_names must carry exactly this map (constant_errors)
+M_ARM_NAMES = dict({v: k for k, v in _planned_aliases().items()}, **{HOST_ARM: "host"})
+
+
+def _cell_arms(c):
+    return (FIXED[c] if c in FIXED else PARTS[c])["arms"]
 
 
 class Unsealed(Exception):
@@ -182,6 +202,9 @@ def _sealed_file_errors(where, entry, base, cells):
             continue
         errs += ["%s (%s): cells.%s.%s is pending: %s" % (where, f, c, a, x["pending"]) for a, x in sorted(got.items())
                  if isinstance(x, dict) and x.get("pending")]
+        errs += ["%s (%s): cells.%s has no %s, M's name for arm %s (M_ARM_NAMES): a sealed cell's arm needs M's "
+                 "prediction" % (where, f, c, M_ARM_NAMES[a], a) for a in _cell_arms(c)
+                 if not isinstance(got.get(M_ARM_NAMES[a]), dict)]
     return errs
 
 
@@ -239,6 +262,10 @@ def constant_errors(pred):
             "equivalence_percentiles": list(cluster.EQ_CI), "equivalence_delta": cluster.DELTA}
     errs = ["rule.%s %r is not the code's %r (cluster.py)" % (k, r.get(k), v) for k, v in want.items()
             if r.get(k) != v]
+    m = pred.get("M") or {}
+    if "arm_names" in m and m["arm_names"] != M_ARM_NAMES:
+        errs.append("M.arm_names %r is not the code's %r (check_predictions.M_ARM_NAMES); the map is fixed in code"
+                    % (m["arm_names"], M_ARM_NAMES))
     ch = _chain_arrays()
     t = (pred.get("T") or {}).get("cells") or {}
     for cell, arr in (("A", "LADDER_TA"), ("C", "LADDER_TC")):
@@ -595,8 +622,8 @@ def _score_cp(pred, meas):
                                                               "outcome": oc}}}
 
 
-def _m_arm(pred, arm):
-    return (pred.get("M") or {}).get("arm_names", {}).get(arm, arm)
+def _m_arm(arm):
+    return M_ARM_NAMES[arm]
 
 
 def _score_m(pred, meas, src):
@@ -606,12 +633,13 @@ def _score_m(pred, meas, src):
         sealed = pred.get(M_CELL_SEAL[c]) is True
         arms = FIXED[c]["arms"] if c in FIXED else PARTS[c]["arms"]
         for a in arms:
-            mp = (((src.get(c) or {}).get("cells") or {}).get(c) or {}).get(_m_arm(pred, a))
+            mp = (((src.get(c) or {}).get("cells") or {}).get(c) or {}).get(_m_arm(a))
             row = {"cell": c, "arm": a, "predicted": mp, "steps": None}
             if not sealed:
                 row["score"] = "not scored: part unsealed"
-            elif not isinstance(mp, dict) or mp.get("pending"):
-                row["score"] = "pending: %s" % ((mp or {}).get("pending") or "no prediction in M")
+            elif not isinstance(mp, dict) or mp.get("pending"):  # review 5106278072: an error, never "pending"
+                raise ValueError("M: sealed cell %s, arm %s: M has %s for %s" % (
+                    c, a, "only a pending entry" if isinstance(mp, dict) else "no prediction", _m_arm(a)))
             elif c in FIXED:
                 row.update(_score_m_fixed(meas, c, a, mp))
             else:

@@ -67,12 +67,6 @@
    "X1on"
   ],
   "why": "SPEC §2, §7: M is fitted on E24's rungs; T, X2-base and X1's SMT-on baselines repeat E24's conditions",
-  "arm_names": {
-   "e24-resident": "resident-inf",
-   "e24-sbx": "sbx",
-   "e24-lease": "lease",
-   "e26-host": "host"
-  },
   "sealing": "ruling R26: M.file and M.sha256 are the base model (cells D and Cp, the shipped-clock form), fixed at m_sealed: a change to that file afterwards is an error. Each extension (H: the host arm; X1off: SMT off) is its own file and sha256 under M.extensions, written and checked at its part's flag (SPEC §7)."
  },
  "cells": {

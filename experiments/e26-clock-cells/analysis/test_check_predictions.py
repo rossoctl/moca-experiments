@@ -252,6 +252,49 @@ def test_m_base_pinned_extensions_sealed_with_their_part(tmp_path):
     assert any(e.startswith("M.sha256") and "changed since its seal" in e for e in errs), errs
 
 
+def test_m_arm_names_are_fixed_in_code(meas):
+    """Review 5106278072: the measured arm -> M arm map is the code's (planned.ARM_ALIASES inverted, plus the host
+    arm), not predictions.json's; a file that carries a different map is invalid at a seal."""
+    sys.path.insert(0, os.path.join(HERE, "clock-model"))
+    import planned  # noqa: E402
+    assert C.M_ARM_NAMES == dict({v: k for k, v in planned.ARM_ALIASES.items()}, **{"e26-host": "host"})
+    assert "arm_names" not in template()["M"]
+    p = filled()
+    assert C.check_predictions(p, base=E26) == []
+    for bad in ({"e24-resident": "resident-inf", "e24-sbx": "lease", "e24-lease": "sbx", "e26-host": "host"}, {}):
+        q = copy.deepcopy(p)
+        q["M"]["arm_names"] = bad  # swapped, or dropped to an empty map
+        assert any(e.startswith("M.arm_names") for e in C.check_predictions(q, base=E26)), bad
+    q = copy.deepcopy(p)
+    q["M"]["arm_names"] = dict(C.M_ARM_NAMES)
+    assert C.check_predictions(q, base=E26) == []
+    # a swapped map in the file does not move the scoring: sbx is still scored against M's sbx
+    q["M"]["arm_names"] = {"e24-sbx": "lease", "e24-lease": "sbx"}
+    rows = {(r["cell"], r["arm"]): r for r in C.score_part(q, meas, "M", base=E26)["rows"]}
+    m = load(M_MINI)
+    assert rows[("Cp", "e24-sbx")]["predicted"] == m["cells"]["Cp"]["sbx"]
+
+
+def test_sealed_m_cell_without_the_arm_is_an_error(tmp_path, meas):
+    """Review 5106278072: a sealed cell whose arm has no M entry is an error (check_predictions, and score_part
+    raises), never a "pending" row."""
+    m = load(M_MINI)
+    del m["cells"]["D"]["sbx"]
+    mp = tmp_path / "predictions-M.json"
+    mp.write_text(json.dumps(m))
+    p = filled()
+    p["M"].update(file=str(mp), sha256=C.sha256(str(mp)))
+    errs = C.check_predictions(p, base=E26)
+    assert any("cells.D has no sbx" in e and "e24-sbx" in e for e in errs), errs
+    assert "invalid" in C.scorecard(p, meas, base=E26)["M"]
+    with pytest.raises(ValueError, match="sealed cell D, arm e24-sbx"):
+        C.score_part(p, meas, "M", base=E26)
+    # unsealed D: not scored, no error from the scorer
+    p["capped_sealed"] = p["d_sealed"] = False
+    rows = {(r["cell"], r["arm"]): r for r in C.score_part(p, meas, "M", base=E26)["rows"]}
+    assert rows[("D", "e24-sbx")]["score"] == "not scored: part unsealed"
+
+
 def test_h_and_d_hand_cells_have_their_own_seals(meas):
     """Ruling R28: cells.H and cells.D are written from their parts' calibrations (SPEC §10), so they are sealed by
     h_sealed and d_sealed, after full_sealed and capped_sealed; the template has both false."""
