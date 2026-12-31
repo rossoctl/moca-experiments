@@ -145,10 +145,27 @@ def test_step_down_below_the_start_happens_once_in_total():
                            "1024 reads fail on 1 seed, 1280 reads within noise on 3 seeds, 1536 reads fail on 1 seed)"
                            ": the range has no bottom"), stop
     assert V.ladder_range({n: x["reading"] for n, x in rd.items()})["lo"] is None
-    # a failing start steps down once too, and a fail there stops
+
+
+def test_failing_start_keeps_stepping_down():
+    """Coordinator's correction: a failing start steps down one rung at a time until a rung holds or the ladder's
+    bottom (E24's rule), so a sealed range set too high still finds N_max; only the noise step is limited to one."""
     rd = {1280: r("fail", 1)}
     assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 1024, "seed": 1}
     rd[1024] = r("fail", 1)
+    assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 768, "seed": 1}
+    rd[768] = r("hold", 1)  # the bottom: seeds 2 and 3, then decided
+    assert V.next_action(rd, CP, 1280) == {"do": "seed", "n": 768, "seed": 2}
+    rd[768] = r("hold", 1, 2, 3)
+    assert V.next_action(rd, CP, 1280) == {"do": "stop", "n": None, "seed": None, "why": "decided"}
+    assert V.ladder_range({n: x["reading"] for n, x in rd.items()}) == {"lo": 768, "hi": 768, "labelled": 1024}
+    rd[768] = r("fail", 1)  # down to the ladder's bottom: a stop, the reason as read
+    stop = V.next_action(rd, CP, 1280)
+    assert stop["do"] == "stop" and "stepped down from the start 1280 to the ladder's first rung" in stop["why"], stop
+    # a failing start's step reaching a within-noise rung still gets the noise step, once
+    rd = {1280: r("fail", 1), 1024: r("within noise", 1, 2, 3)}
+    assert V.next_action(rd, CP, 1280) == {"do": "rung", "n": 768, "seed": 1}
+    rd[768] = r("fail", 1)
     stop = V.next_action(rd, CP, 1280)
     assert stop["do"] == "stop" and "stepped down once below the start 1280" in stop["why"], stop
 
