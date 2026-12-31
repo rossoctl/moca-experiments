@@ -80,6 +80,10 @@
 # goes on. A restore that fails (an unpin, SMT on, cstates.sh base, the policy compare or the final hostcheck.sh) adds a
 # HALT line and makes the exit 1 (4 stays 4). Investigate, report, then rm $OUT/HALT.
 #
+# Signals: INT or TERM end the chain through the EXIT trap's restore, which ignores further signals until it is done.
+# Bash runs the trap only once the foreground command (a rung.sh, a baseline.sh) has returned, so stop the chain as a
+# process group (kill -TERM -PGID: the nohup'ed chain is its group's leader), which ends the rung too.
+#
 # Output: "E26 <stage> <arm> ..." lines (arm "-" for the stage); a .done file per (stage, step) in $OUT, so a rerun
 # skips finished steps; per part x arm $OUT/STAGE-ARM-range.json (verdict.py range). Exit 0 done, 1 a rig error or a
 # failed bring-up check, 2 refused or usage, 4 halted, 6 refused: an unsealed part.
@@ -126,6 +130,7 @@ TASKSET=${E26_TASKSET:-taskset}
 MIDDUTY=${E26_MIDDUTY:-bash $HERE/../extract/midduty.sh}
 APT_MARK=${E26_APT_MARK:-apt-mark}
 DF=${E26_DF:-df -P}
+PINCHECK=${E26_PINCHECK:-} # rung.sh's own pin check (lib.sh e15_pin_bad) for the X1 dry run (ruling R24); see pincheck
 HOST_LIVE_TEST=${E26_HOST_LIVE_TEST:-sudo -n env E26_LIVE_ROOTFS=$ROOT/e26/rootfs bash $HERE/tests/host.test.sh}
 CL="python3 $E24R/chainlib.py"
 C26="python3 $HERE/chain26.py"
@@ -244,10 +249,26 @@ BURN=()
 SNAP=$OUT/$STAGE-policies.shipped
 SNAP_TAKEN=0
 SWLOG=$OUT/$STAGE-switches.log
+# BRINGUP_SNAP: the shipped policies as bring-up found them, the reference every pinned stage starts from (a drift
+# hostcheck.sh cannot see, such as a changed max with min != max, must not become a stage's baseline).
+BRINGUP_SNAP=$OUT/bringup-policies.shipped
+# snapshot: this stage's snapshot of every cpufreq policy's scaling_min_freq/scaling_max_freq (the restore's
+# reference), checked against bring-up's: a difference, or no bring-up snapshot, refuses the stage (exit 2) before
+# any switch. Bring-up writes BRINGUP_SNAP the first time; a rerun of bring-up checks against it like any stage.
 snapshot() {
-  $C26 policies "$SYS" >"$SNAP" && [ -s "$SNAP" ] || rig_error - "no cpufreq policy snapshot ($SNAP)"
+  $C26 policies "$SYS" >"$SNAP.new" && [ -s "$SNAP.new" ] || rig_error - "no cpufreq policy snapshot ($SNAP)"
+  if [ "$STAGE" = bringup ] && [ ! -f "$BRINGUP_SNAP" ]; then
+    mv "$SNAP.new" "$BRINGUP_SNAP"
+  else
+    local d
+    [ -f "$BRINGUP_SNAP" ] || refuse - "no $BRINGUP_SNAP (chain.sh bringup writes the shipped cpufreq policies)"
+    d=$(diff "$BRINGUP_SNAP" "$SNAP.new" 2>&1) || refuse - "the cpufreq policies differ from bring-up's" \
+      "($BRINGUP_SNAP): $(grep '^[<>]' <<<"$d" | head -8 | tr '\n' ' ')- the host drifted; restore it by hand first"
+    mv "$SNAP.new" "$SNAP"
+  fi
   SNAP_TAKEN=1
-  say "- policies: $(wc -l <"$SNAP" | tr -d ' ') cpufreq policies' scaling_min_freq/scaling_max_freq snapshot ($SNAP)"
+  say "- policies: $(wc -l <"$SNAP" | tr -d ' ') cpufreq policies' scaling_min_freq/scaling_max_freq snapshot ($SNAP)," \
+    "as bring-up's"
 }
 # policy_check WHAT: every cpufreq policy back at the snapshot's values (all of them, not only min = max).
 policy_check() {
@@ -322,6 +343,7 @@ burn_stop() {
 on_exit() {
   local st=$? ok=1
   trap - EXIT
+  trap '' INT TERM # a second signal must not cut the restore short
   burn_stop
   cst_base || ok=0
   unpin || ok=0 # SPEC §6.3: unpin, then SMT on
@@ -391,6 +413,14 @@ dtag() {
   [ "$3" = 1 ] || t=${t:+$t-}s$3
   echo "$t"
 }
+# clock_read DIR: E24's clock check (infolib.py clock) on DIR into CLK ("MHZ ok|low"); 1 with CLK the reason when DIR
+# has no busy clock.
+CLK=""
+clock_read() {
+  CLK=$($CLOCK "$1" "$BASE_KHZ" "$PIN_KHZ" "$1.clock.json" 2>&1) && [[ "$CLK" =~ ^[0-9.]+\ (ok|low)$ ]] && return 0
+  CLK=$(tail -1 <<<"$CLK")
+  return 1
+}
 # dname N ETAG: the rung directory's name.
 dname() { echo "N$1${2:+-$2}"; }
 # run_rung POINT ARM N SEED WARMUP KMULT ETAG: one rung, judged and checked; returns only when every check passed.
@@ -420,12 +450,10 @@ run_rung() {
   $JUDGE "$dir" "$arm" >>"$log" 2>&1 || rig_error "$who" "judge26.py exit on $dir ($log: $(tail -1 "$log"))"
   note_delta "$arm" "$dir"
   if [ "$CLOCK_ON" = 1 ]; then
-    local clk
-    clk=$($CLOCK "$dir" "$BASE_KHZ" "$PIN_KHZ" "$dir.clock.json" 2>&1) && [[ "$clk" =~ ^[0-9.]+\ (ok|low)$ ]] ||
-      rig_error "$who" "no busy clock for $dir ($(tail -1 <<<"$clk"))"
-    say "$who clock ${clk% *} MHz ${clk#* }"
-    [ "${clk#* }" = ok ] || [ "$MEASURED" = 0 ] ||
-      halt "$arm" 4 "clock N=$n seed=$seed ${clk% *} MHz, below 98% of the pin $((PIN_KHZ / 1000)) MHz ($dir.clock.json)"
+    clock_read "$dir" || rig_error "$who" "no busy clock for $dir ($CLK)"
+    say "$who clock ${CLK% *} MHz ${CLK#* }"
+    [ "${CLK#* }" = ok ] || [ "$MEASURED" = 0 ] ||
+      halt "$arm" 4 "clock N=$n seed=$seed ${CLK% *} MHz, below 98% of the pin $((PIN_KHZ / 1000)) MHz ($dir.clock.json)"
   fi
   if [ "$MANIP" != base ]; then
     local mrc=0 m
@@ -532,7 +560,8 @@ fixed() {
 # start), in this shell (a refusal here stops the chain).
 START=""
 start_rung() {
-  START=$($CL start "$PRED" "$@" 2>/dev/null) || refuse "$2" "no start rung from $PRED (cells.$1.$2.range on the ladder)"
+  START=$($CL start "$PRED" "$@" 2>>"$OUT/$STAGE-start.err") ||
+    refuse "$2" "no start rung from $PRED (cells.$1.$2.range on the ladder: $(tail -1 "$OUT/$STAGE-start.err"))"
 }
 # shellcheck disable=SC2329 # calibrate runs through step "$@"
 # cal POINT ARM LIVE: baseline.sh POINT ARM, every seed and probe guard-checked, a copy in $OUT, then marked live.
@@ -542,6 +571,28 @@ cal() {
   $BASELINE "$1" "$2" || return
   dirs=$($CL cal-dirs "$RUNS/$1/$2/N1/baseline.json" "$RUNS/$1/$2") || return 1
   for d in $dirs; do $JUDGE "$d" "$2" --guard-only || return 1; done
+  # At the pin (X1's pin2700-smtoff, C′'s lowduty-pin2700): every calibration run's busy clock (E24's check). A run
+  # with no perf row inside its window (a probe shorter than perfsample.sh's first 60 s sample) is noted, not a rig
+  # error; none at all is. Below 98% of the pin: exit 4 (calibrate halts), nothing marked live.
+  if [ "$PINNED" = 1 ]; then
+    local nclk=0
+    for d in $dirs; do
+      if clock_read "$d"; then
+        nclk=$((nclk + 1))
+        echo "clock $d ${CLK% *} MHz ${CLK#* }"
+        [ "${CLK#* }" = ok ] || {
+          echo "chain.sh: CLOCK_LOW $d ${CLK% *} MHz, below 98% of the pin $((PIN_KHZ / 1000)) MHz"
+          return 4
+        }
+      else
+        echo "clock $d none ($CLK)"
+      fi
+    done
+    [ "$nclk" -gt 0 ] || {
+      echo "chain.sh: no calibration run of $1 $2 has a busy clock"
+      return 1
+    }
+  fi
   cp -p "$RUNS/$1/$2/N1/baseline.json" "$OUT/$STAGE-$1-$2-baseline.json" && echo "$3" >"$OUT/baseline-$1-$2.live"
 }
 # calibrate POINT ARM LIVE: cal unless the live marker already says LIVE (Cp-smoke's and Cp's are shared).
@@ -553,10 +604,13 @@ calibrate() {
     return 0
   fi
   [ "$PINNED" != 1 ] || need_pin "$2 $1 calibration"
+  # e15-host.slice: stopped around the whole calibration, not each of its N = 1 rungs: baseline.sh runs rung.sh, whose
+  # stop_rung_units (lib.sh, E26=1) stops the slice at every rung's end, so no Exec outlives one calibration rung.
   [ "$2" != e26-host ] || slice_stop "$2 calibration"
   local st=0
   step "$2 $1 calibration ($3)" "cal-$1-$2" cal "$1" "$2" "$3" || st=$?
   [ "$2" != e26-host ] || slice_stop "$2 calibration"
+  [ "$st" != 4 ] || halt "$2" 4 "clock in the $1 calibration: $(grep -m1 '^chain.sh: CLOCK_LOW' "$OUT/$STAGE-cal-$1-$2.log" | cut -c21-)"
   [ "$st" = 0 ] || rig_error "$2" "the $1 calibration failed ($OUT/$STAGE-cal-$1-$2.log)"
 }
 # check_rung POINT ARM TAG GATE: SPEC §6.5's N = 1 check rung (classprobe.sh under E15_PROBE_TAG=TAG-check: runs
@@ -613,11 +667,33 @@ host_live() {
     return 1
   }
 }
+# shellcheck disable=SC2329 # called from x1_dry, which runs through step "$@"
+# pincheck KHZ: lib.sh's e15_pin_bad (rung.sh's pin check) on this host, E26=1: prints the policies it refuses.
+pincheck() {
+  if [ -n "$PINCHECK" ]; then
+    E15_SYS=$SYS E26=1 $PINCHECK "$1"
+  else
+    # shellcheck disable=SC2016 # the inner script's own arguments
+    E15_SYS=$SYS E26=1 bash -c '. "$1/lib.sh" && e15_pin_bad "$2"' _ "$SRC/e15/rig" "$1"
+  fi
+}
 # shellcheck disable=SC2329
 x1_dry() {
   smt_off
   pin_on
   echo "online: $(awk '{ n += ($2 != "-") } END { print n " of " NR }' <($C26 policies "$SYS")) cpufreq policies readable"
+  # rung.sh's own pin check against the SMT-off, pinned host (ruling R24). infolib's occupancy with unpaired
+  # thread_siblings_list is covered by Task 5's unit tests (sample.sh), not run here.
+  local bad
+  bad=$(pincheck "$PIN_KHZ" 2>&1) || {
+    echo "chain.sh: rung.sh's pin check could not run: $bad"
+    return 1
+  }
+  [ -z "$bad" ] || {
+    echo "chain.sh: rung.sh's pin check refuses the SMT-off pinned host:$bad"
+    return 1
+  }
+  echo "rung.sh's pin check: pinned (SMT off)"
   $TURBO status || return 1
   unpin || return 1
   smt_on || return 1
@@ -654,18 +730,20 @@ burner_record() { burner_kind | tee "$OUT/anchor-burner.txt"; }
 rc=0
 case "$STAGE" in
 bringup)
-  step "E24's binaries (E24's bring-up record)" e24-sha $CL sha-check "$E24OUT/binaries.sha256" || exit 1
-  step "kernel hold" khold kernel_hold || exit 1
-  step volume volume $DF "$ROOT" || exit 1
-  step "setup.sh (E26=1)" setup $SETUP || exit 1
-  step "host wrapper live tests" host-live host_live || exit 1
+  # bringup_failed: a failed check halts (HALT, exit 1), as a rig error does: the user rules before any stage.
+  bringup_failed() { halt - 1 "bring-up check $1 failed ($OUT/bringup-$1.log: $(tail -1 "$OUT/bringup-$1.log" 2>/dev/null))"; }
+  step "E24's binaries (E24's bring-up record)" e24-sha $CL sha-check "$E24OUT/binaries.sha256" || bringup_failed e24-sha
+  step "kernel hold" khold kernel_hold || bringup_failed khold
+  step volume volume $DF "$ROOT" || bringup_failed volume
+  step "setup.sh (E26=1)" setup $SETUP || bringup_failed setup
+  step "host wrapper live tests" host-live host_live || bringup_failed host-live
   snapshot
-  step "X1 dry run" x1dry x1_dry || exit 1
-  step "c1e.sh status" c1e $C1E status || exit 1
-  step "cpuidle disable on the idle host" cpuidle cpuidle_dry || exit 1
-  step "midduty extraction" midduty midduty || exit 1
-  step "anchor burner" burner burner_record || exit 1
-  step binaries.sha256 sha256 $CL sha-write "$OUT/binaries.sha256" "${BINS[@]}" || exit 1
+  step "X1 dry run" x1dry x1_dry || bringup_failed x1dry
+  step "c1e.sh status" c1e $C1E status || bringup_failed c1e
+  step "cpuidle disable on the idle host" cpuidle cpuidle_dry || bringup_failed cpuidle
+  step "midduty extraction" midduty midduty || bringup_failed midduty
+  step "anchor burner" burner burner_record || bringup_failed burner
+  step binaries.sha256 sha256 $CL sha-write "$OUT/binaries.sha256" "${BINS[@]}" || bringup_failed sha256
   ;;
 TA | TC)
   if [ "$STAGE" = TA ]; then set -- default 1200 1 ta "${LADDER_TA[@]}"; else set -- lowduty 3600 2 tc "${LADDER_TC[@]}"; fi
@@ -713,6 +791,14 @@ anchor)
   burn_stop
   ;;
 X2)
+  # ruling R23 (SPEC §6.4): C1E auto-promotion must be off, as the manipulation check cannot account for it
+  c1e=$($C1E status 2>&1) || rig_error - "c1e.sh status failed: $(tail -1 <<<"$c1e")"
+  echo "$c1e" >"$OUT/X2-start-c1e.log"
+  if grep -q 'c1e_promotion=on' <<<"$c1e"; then
+    echo "$STAGE - $(utc) C1E auto-promotion on ($(grep 'c1e_promotion=on' <<<"$c1e" | tr '\n' ';'))" >>"$OUT/HALT"
+    refuse - "C1E auto-promotion is on (MSR 0x1FC bit 1: $(grep -c 'c1e_promotion=on' <<<"$c1e") package(s);" \
+      "$OUT/X2-start-c1e.log): SPEC §6.4 needs it off for the manipulation check (ruling R23)"
+  fi
   for MANIP in "${X2_SETTINGS[@]}"; do
     left=0
     for arm in "${ARMS[@]}"; do is_done "$arm-x2$MANIP" || left=1; done
@@ -728,8 +814,8 @@ X2)
   MANIP=base
   ;;
 D)
-  for arm in "${ARMS[@]}"; do calibrate midduty "$arm" capped; done
   for arm in "${ARMS[@]}"; do start_rung D "$arm" "${LADDER_D[@]}"; done # refused before any calibration
+  for arm in "${ARMS[@]}"; do calibrate midduty "$arm" capped; done
   for arm in "${ARMS[@]}"; do
     start_rung D "$arm" "${LADDER_D[@]}"
     climb D midduty "$arm" "$(resident_wu "$arm")" 2 d "$START" "${LADDER_D[@]}"

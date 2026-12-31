@@ -86,6 +86,8 @@ host_state() {
 cat >"$T/turbo" <<'S'
 #!/usr/bin/env bash
 echo "turbo $*" >>"$STUB_CALLS"
+# TERM_ON_UNPIN=1: a second TERM reaches the chain while its restore unpins
+[ "$1 ${TERM_ON_UNPIN:-}" != "unpin 1" ] || kill -TERM "$PPID"
 bash "$REAL_TURBO" "$@"
 rc=$?
 # UNPIN_BREAK=POLICY:KHZ: after an unpin, something else writes POLICY's scaling_max_freq (the policy compare's case)
@@ -132,6 +134,8 @@ arm=$1 n=$2 point=$3 seed=${E15_SEED:-1} tag=${E15_TAG:-} wu=${E15_WARMUP_S:-}
 echo "rung $arm $n $point tag=$tag seed=$seed wu=$wu km=${E15_K_MULT:-1} E26=${E26:-} delta=${E15_WS_DELTA_MB:-}" >>"$STUB_CALLS"
 look() { awk -v a="$arm" -v n="$n" -v s="$seed" -v t="${tag:--}" -v k="$2" '$1 == a && ($2 == n || $2 == "*") && ($3 == s || $3 == "*") && (k == 3 || $4 == t) { v = $0 } END { print v }' "$1"; }
 x=$(look "$XSCEN" 4)
+# "term": the chain is signalled while this rung runs (bash runs its trap once the rung returns)
+if [ "${x##* }" = term ]; then kill -TERM "$PPID"; exit 0; fi
 [ -z "$x" ] || [ "${x##* }" = 0 ] || exit "${x##* }"
 d=$E26_RUNS/$point/$arm/N$n${tag:+-$tag}
 mkdir -p "$d"
@@ -228,6 +232,14 @@ echo "baseline $1 $2 E26=${E26:-}" >>"$STUB_CALLS"
 d=$E26_RUNS/$1/$2
 mkdir -p "$d/N1"
 printf '{"runs": [{"dir": "/srv/e15/runs/%s/%s/N1-s1"}], "evaluable": [], "skipped": [], "probe_runs": [{"dir": "/srv/e15/runs/%s/%s/N1-probe-build"}], "class_medians": {"build": 100, "read": 10}, "global_median_ms": 20}\n' "$1" "$2" "$1" "$2" >"$d/N1/baseline.json"
+# the calibration runs' clock inputs (infolib.py clock): warm-up 0, window 900, three perf rows at CAL_AM (default 1.125)
+for r in N1-s1 N1-probe-build; do
+  mkdir -p "$d/$r"
+  printf '{"seed": 1, "warmup_s": 0, "window_s": 900, "arm": "%s"}\n' "$2" >"$d/$r/params.json"
+  printf '{"t":0.5,"ts":1003.5,"t_launch":3.5}\n' >"$d/$r/samples.jsonl"
+  : >"$d/$r/perf.jsonl"
+  for k in 0 300 600; do printf '{"t0": %s, "secs": 60, "aperf_mperf": %s}\n' $((1000 + k)) "${CAL_AM:-1.125}" >>"$d/$r/perf.jsonl"; done
+done
 [ "$1 $2" != "${BASELINE_FAIL:-}" ] || exit 1
 S
 # classprobe: probe runs N1-<E15_PROBE_TAG>-<class>, 20 in-window ok calls each, added latency build 100, read 10, or
@@ -241,7 +253,9 @@ for c in build read; do
   a=$(awk -v a="$2" -v t="$E15_PROBE_TAG" -v c="$c" '$1 == a && $2 == t && $3 == c { v = $4 } END { print v }' "$PSCEN")
   [ -n "$a" ] || { [ "$c" = build ] && a=100 || a=10; }
   : >"$d/calls.jsonl"
-  for i in $(seq 1 20); do printf '{"class": "%s", "in_window": true, "status": "ok", "planned_dur_ms": 1000, "observed_ms": %s}\n' "$c" $((1000 + a)) >>"$d/calls.jsonl"; done
+  m=20
+  [ "$c" != "${PROBE_FEW:-}" ] || m=19
+  for i in $(seq 1 "$m"); do printf '{"class": "%s", "in_window": true, "status": "ok", "planned_dur_ms": 1000, "observed_ms": %s}\n' "$c" $((1000 + a)) >>"$d/calls.jsonl"; done
   echo "$d"
 done
 S
@@ -254,7 +268,8 @@ S
 cat >"$T/c1e" <<'S'
 #!/usr/bin/env bash
 echo "c1e $*" >>"$STUB_CALLS"
-echo "package 0 cpu 0 msr_0x1fc=0x2 c1e_promotion=on"
+echo "package 0 cpu 0 msr_0x1fc=0x0 c1e_promotion=off"
+[ "${C1E_ON:-}" != 1 ] || echo "package 1 cpu 48 msr_0x1fc=0x2 c1e_promotion=on"
 S
 # cstate (bring-up): cpuidle snapshots of an idle window, the setting's states idle 0, the others 1000.
 cat >"$T/cstate" <<'S'
@@ -272,6 +287,14 @@ echo "taskset $1 $2" >>"$STUB_CALLS"
 echo $$ >>"$BURN_PIDS"
 exec cat "$BURN_FIFO"
 S
+E15R=$(cd "$RIG/../../e15-session-density/rig" && pwd)
+mkdir -p "$T/e15-rig-test.root"
+cat >"$T/pincheck" <<S
+#!/usr/bin/env bash
+echo "pincheck \$*" >>"\$STUB_CALLS"
+E15_ROOT=$T/e15-rig-test.root E15_TEST_ROOT=$T/e15-rig-test.root bash -c '. "\$1/lib.sh" && e15_pin_bad "\$2"' _ "$E15R" "\$1"
+S
+chmod +x "$T/pincheck"
 for c in slice-stop setup mdelta apt-mark df midduty hostlive; do
   # shellcheck disable=SC2016 # the stub's body, expanded when it runs
   printf '#!/usr/bin/env bash\necho "%s $*" >>"$STUB_CALLS"\n' "$c" >"$T/$c"
@@ -322,7 +345,7 @@ run() {
     E26_RUNG="$T/rung" E26_BASELINE="$T/baseline" E26_CLASSPROBE="$T/classprobe" E26_SETUP="$T/setup" E26_JUDGE="$T/judge" \
     E26_VERDICT="python3 $T/verdict.py" E26_SMT="$T/smt" E26_CSTATES="$T/cstates" E26_CSTATE="$T/cstate" E26_C1E="$T/c1e" \
     E26_TURBO="$T/turbo" E26_CAP="$T/cap" E26_MEASURED_DELTA="$T/mdelta" E26_SLICE_STOP="$T/slice-stop" E26_STRESS_NG= \
-    E26_TASKSET="$T/taskset" E26_MIDDUTY="$T/midduty" E26_APT_MARK="$T/apt-mark" E26_DF="$T/df" E26_HOST_LIVE_TEST="$T/hostlive" \
+    E26_PINCHECK="$T/pincheck" E26_TASKSET="$T/taskset" E26_MIDDUTY="$T/midduty" E26_APT_MARK="$T/apt-mark" E26_DF="$T/df" E26_HOST_LIVE_TEST="$T/hostlive" \
     bash "$CHAIN" "$@"
 }
 reset() {
@@ -336,7 +359,11 @@ reset() {
 rungs() { grep '^rung ' "$T/calls" | grep -e "${1:-.}" | awk '{ print $2, $3, $5, $7, $8 }' | tr '\n' ';'; }
 # calls_of WORDS: the calls whose first word is one of WORDS, in order.
 calls_of() { awk -v w=" $* " 'index(w, " " $1 " ") { print }' "$T/calls" | tr '\n' ';'; }
-bins_sha() { python3 "$E24R/chainlib.py" sha-write "$T/out/binaries.sha256" "$T/bin/microvm-worker-e24" "$T/bin/null-responder-e24" "$T/bin/e15-driver-e24" "$T/bin/e26-worker"; }
+# bins_sha: bring-up's records, as bringup leaves them: binaries.sha256 and the shipped cpufreq policies.
+bins_sha() {
+  python3 "$E24R/chainlib.py" sha-write "$T/out/binaries.sha256" "$T/bin/microvm-worker-e24" "$T/bin/null-responder-e24" "$T/bin/e15-driver-e24" "$T/bin/e26-worker"
+  python3 "$RIG/chain26.py" policies "$T/sys" >"$T/out/bringup-policies.shipped"
+}
 STAGES=(bringup TA H X1 anchor TC X2 D Cp-smoke Cp)
 # want KEY: run the section (ONLY="KEY ..." runs only those: guards seals TA n1 halts H X1 anchor X2 Cp bringup).
 want() { [ -z "${ONLY:-}" ] || [[ " $ONLY " == *" $1 "* ]]; }
@@ -460,6 +487,15 @@ pred true true true true
 
 fi
 if want halts; then
+reset
+bins_sha
+out=$(PROBE_FEW="read" run TA e24-resident 2>&1)
+check "n1check: a class with fewer than 20 ok probe calls is listed under unjudged with its count, not judged" \
+  "$?/$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["unjudged"], sorted(d["classes"]))' "$T/out/TA-e24-resident-ta-n1check.json")" \
+  "0/[{'class': 'read', 'ok_calls': 19, 'why': 'fewer than 20 in-window ok calls'}] ['build']"
+
+fi
+if want halts; then
 echo "halts"
 reset
 bins_sha
@@ -516,7 +552,8 @@ check "X1: the SMT-off calibration at pin2700-smtoff (cell A′'s pin2700 untouc
   "$(calls_of baseline)/$(rungs)" \
   "baseline pin2700-smtoff e24-resident E26=1;/e24-resident 384 tag=x1off wu=1200 km=1;e24-resident 448 tag=x1off wu=1200 km=1;e24-resident 448 tag=x1off-s2 wu=1200 km=1;e24-resident 448 tag=x1off-s3 wu=1200 km=1;e24-resident 512 tag=x1off wu=1200 km=1;e24-resident 448 tag=x1on wu=1200 km=1;e24-resident 448 tag=x1on-s2 wu=1200 km=1;e24-resident 448 tag=x1on-s3 wu=1200 km=1;e24-resident 512 tag=x1on wu=1200 km=1;"
 check "X1: every rung's busy clock checked (infolib.py clock, 2700 MHz)" \
-  "$(grep -c 'clock 2700.0 MHz ok' <<<"$out")/$(find "$T"/runs/pin2700*/e24-resident -maxdepth 1 -name '*.clock.json' | wc -l | tr -d ' ')" "9/9"
+  "$(grep -c 'clock 2700.0 MHz ok' <<<"$out")/$(find "$T"/runs/pin2700*/e24-resident -maxdepth 1 -name 'N[0-9]*-x1*.clock.json' | wc -l | tr -d ' ')" "9/9"
+check "X1: the SMT-off calibration's runs clock-checked at the pin" "$(grep -c '^clock .* 2700.0 MHz ok' "$T/out/X1-cal-pin2700-smtoff-e24-resident.log")" "2"
 check "X1: the policy check after the SMT-on switch and at the restore (all 96)" \
   "$(grep -c 'POLICIES .*: all 96 back at the snapshot' <<<"$out")" "2"
 reset
@@ -539,6 +576,43 @@ bins_sha
 out=$(UNPIN_BREAK=policy95:3700000 run X1 2>&1)
 check "X1: a policy not back at its snapshot after the restore (policy95's max, which hostcheck.sh cannot see): RESTORE FAILED, exit 1" \
   "$?/$(grep -c 'POLICIES restore MISMATCH.*policy95 800000 3700000' <<<"$out")/$(grep -c 'RESTORE FAILED' "$T/out/HALT")" "1/1/1"
+for s in X1 Cp-smoke Cp; do
+  reset
+  bins_sha
+  echo 3700000 >"$POL/policy95/scaling_max_freq"
+  out=$(run "$s" 2>&1)
+  check "$s refuses a host whose cpufreq policies drifted from bring-up's snapshot (policy95's max; min != max, so hostcheck.sh passes)" \
+    "$?/$(grep -c 'REFUSED: the cpufreq policies differ from bring-up.*policy95 800000 3700000' <<<"$out")/$(calls_of smt turbo baseline rung)" "2/1/"
+done
+reset
+bins_sha
+rm "$T/out/bringup-policies.shipped"
+out=$(run X1 2>&1)
+check "X1 refuses without bring-up's policy snapshot" "$?/$(calls_of smt turbo)" "2/"
+reset
+bins_sha
+echo "e24-resident 448 2 x1off-s2 term" >"$T/xscen"
+out=$(run X1 2>&1)
+check "X1: a TERM during a rung: exit 1; smt off, pin, then the trap's unpin and SMT on; the host shipped" \
+  "$?/$(calls_of smt turbo)/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)/$(rungs | tr ';' '\n' | grep -c .)" \
+  "1/smt off;turbo pin 2700000;turbo unpin;smt on;/on/0/0/0/shipped/3"
+reset
+bins_sha
+echo "e24-resident 448 2 x1off-s2 term" >"$T/xscen"
+out=$(TERM_ON_UNPIN=1 run X1 2>&1)
+check "X1: a second TERM during the restore's unpin does not cut it short (SMT on still runs; no RESTORE FAILED)" \
+  "$?/$(calls_of smt turbo)/$(host_state)/$(grep -c 'RESTORE FAILED' "$T/out/HALT" 2>/dev/null || echo 0)" \
+  "1/smt off;turbo pin 2700000;turbo unpin;smt on;/on/0/0/0/0"
+reset
+bins_sha
+out=$(CAL_AM=1.0 run X1 2>&1)
+check "X1: a calibration run's busy clock below 98% of the pin halts (exit 4), no rung, not live, the host restored" \
+  "$?/$(grep -c 'clock in the pin2700-smtoff calibration: .*2400.0 MHz, below 98% of the pin 2700 MHz' "$T/out/HALT")/$(rungs)/$([ -e "$T/out/baseline-pin2700-smtoff-e24-resident.live" ] && echo live)/$(host_state)" \
+  "4/1///on/0/0/0"
+reset
+bins_sha
+out=$(CAL_AM=1.0 run Cp-smoke 2>&1)
+check "Cp-smoke: a low clock in a lowduty-pin2700 calibration halts too" "$?/$(grep -c 'clock in the lowduty-pin2700 calibration' "$T/out/HALT")/$(rungs)" "4/1/"
 reset
 bins_sha
 rm "$T/e24out/baseline-pin2700-e24-resident.live"
@@ -585,8 +659,13 @@ check "X2: exit 0, cpuidle restored" "$?/$(host_state)" "0/on/0/0/0"
 check "X2: base, deep, shallow in turn (cstates.sh), base after each" "$(calls_of cstates)" "cstates deep;cstates base;cstates shallow;cstates base;"
 check "X2: per setting one check rung per arm, then 1024 x seeds 1 2 per arm" "$(calls_of classprobe | tr ';' '\n' | awk '{print $3, $4}' | tr '\n' ';')/$(rungs | tr ';' '\n' | grep -c '1024 tag=x2')" \
   "e24-sbx tag=x2base-check;e24-resident tag=x2base-check;e24-sbx tag=x2deep-check;e24-resident tag=x2deep-check;e24-sbx tag=x2shallow-check;e24-resident tag=x2shallow-check;/12"
-check "X2: c1e.sh status before every rung" "$(grep -c '^c1e status' "$T/calls")/$(grep -c c1e_promotion "$T/out/X2-deep-c1e.log")" "12/4"
+check "X2: c1e.sh status at the start and before every rung" "$(grep -c '^c1e status' "$T/calls")/$(grep -c c1e_promotion "$T/out/X2-deep-c1e.log")" "13/4"
 check "X2: the manipulation check after each deep and shallow rung" "$(grep -c 'manipulation deep pass\|manipulation shallow pass' <<<"$out")" "8"
+reset
+bins_sha
+out=$(C1E_ON=1 run X2 2>&1)
+check "X2 refuses when c1e.sh shows C1E auto-promotion on for a package (ruling R23): exit 2, HALT, nothing switched or run" \
+  "$?/$(grep -c 'REFUSED: C1E auto-promotion is on' <<<"$out")/$(grep -c 'C1E auto-promotion on (package 1 cpu 48' "$T/out/HALT")/$(calls_of cstates classprobe rung)" "2/1/1/"
 reset
 bins_sha
 echo "e24-sbx 1024 1 0 0 0 1000" >"$T/mscen"
@@ -614,6 +693,19 @@ bins_sha
 out=$(run D 2>&1)
 check "D: exit 0; the midduty calibrations first" "$?/$(calls_of baseline)" \
   "0/baseline midduty e24-resident E26=1;baseline midduty e24-sbx E26=1;baseline midduty e24-lease E26=1;"
+reset
+bins_sha
+python3 - "$T/pred.json" <<'P'
+import json, sys
+d = json.load(open(sys.argv[1])); del d["cells"]["D"]["e24-lease"]; json.dump(d, open(sys.argv[1], "w"))
+P
+out=$(run D 2>&1)
+check "D refuses a missing start range before any calibration, the reason logged" \
+  "$?/$(calls_of baseline)/$(grep -c 'REFUSED: no start rung .*cells.D.e24-lease.range.*no cells.D.e24-lease.range' <<<"$out")" "2//1"
+pred true true true true
+reset
+bins_sha
+out=$(run D 2>&1)
 check "D: start two rungs below each range (resident 384 -> 256, sbx 320 -> 256)" \
   "$(rungs e24-resident | cut -d';' -f1)/$(rungs e24-sbx | cut -d';' -f1)" "e24-resident 256 tag=d wu=7200 km=2/e24-sbx 256 tag=d wu=3600 km=2"
 d_res=$(rungs 'rung e24-resident' | tr ';' '\n' | grep -c . )
@@ -641,15 +733,17 @@ reset
 out=$(run bringup 2>&1)
 check "bringup: exit 0, the host shipped after it" "$?/$(host_state)/$([ "$(shipped_sum)" = "$SHIPPED" ] && echo shipped)" "0/on/0/0/0/shipped"
 check "bringup: the checks in order (setup, live tests, X1 dry run, c1e, cpuidle deep and shallow, midduty)" \
-  "$(calls_of apt-mark df setup hostlive smt turbo c1e cstates cstate midduty)" \
-  "apt-mark showhold;df $T/root;setup ;hostlive ;smt off;turbo pin 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
+  "$(calls_of apt-mark df setup hostlive smt turbo pincheck c1e cstates cstate midduty)" \
+  "apt-mark showhold;df $T/root;setup ;hostlive ;smt off;turbo pin 2700000;pincheck 2700000;turbo status;turbo unpin;smt on;c1e status;cstates deep;cstate start bringup-cpuidle-deep 60;cstates base;cstates shallow;cstate start bringup-cpuidle-shallow 60;cstates base;"
+check "bringup: rung.sh's own pin check (lib.sh e15_pin_bad) passes on the SMT-off pinned host (48 online), and the snapshot is written" \
+  "$(grep -c "rung.sh's pin check: pinned (SMT off)" "$T/out/bringup-x1dry.log")/$(wc -l <"$T/out/bringup-policies.shipped" | tr -d ' ')" "1/96"
 check "bringup writes binaries.sha256 last (four binaries) and records the anchor's burner" \
   "$(wc -l <"$T/out/binaries.sha256" | tr -d ' ')/$(cat "$T/out/anchor-burner.txt")" "4/taskset"
 reset
 echo "e15-driver-e24 v2" >"$T/bin/e15-driver-e24"
 out=$(run bringup 2>&1)
-check "bringup: E24's binaries not as E24's bring-up recorded them: fails first, no binaries.sha256" \
-  "$?/$(calls_of apt-mark setup smt)/$([ -e "$T/out/binaries.sha256" ] && echo sha)" "1//"
+check "bringup: E24's binaries not as E24's bring-up recorded them: fails first, HALT, no binaries.sha256" \
+  "$?/$(calls_of apt-mark setup smt)/$([ -e "$T/out/binaries.sha256" ] && echo sha)/$(grep -c '^bringup - .* bring-up check e24-sha failed' "$T/out/HALT")" "1///1"
 echo "e15-driver-e24 v1" >"$T/bin/e15-driver-e24"
 
 fi

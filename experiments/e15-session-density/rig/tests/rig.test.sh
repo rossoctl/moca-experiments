@@ -5235,6 +5235,11 @@ test_e24_pin2700_point() {
   SRUNG_POINT=$PT e24rung e24-sbx E15_SYS="$FS" E26=1 E26_CAPTURE="$TMP/e26-pin-noop-cap.sh" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"
   check "pin2700 rung under E26=1: an online unpinned policy is still refused" \
     "$?/$(grep -c 'got: policy1 800000-3800000$' "$TMP/ship-rung.out")" "2/1"
+  check "e15_pin_bad (lib.sh, rung.sh's pin check; chain.sh's X1 dry run runs it): the online unpinned policy only" \
+    "$(t24 fresh-metal 'e15_pin_bad 2700000; echo "|"; echo 0 >"$E15_SYS/devices/system/cpu/cpu1/online"; e15_pin_bad 2700000; echo "|"' E26=1 E15_SYS="$FS")" \
+    " policy1 800000-3800000|
+|"
+  echo 1 >"$FS/devices/system/cpu/cpu1/online"
   rm -rf "$FS/devices/system/cpu/cpu1" "$pol/policy0/affected_cpus" "$pol/policy1/affected_cpus"
   ptpol 800000 3800000 800000 3800000
   e24rung e24-sbx E15_SYS="$FS" STUB_BANNER=custom STUB_BANNER_TEXT="$(e24b "$E24_DEF_LEASE")"

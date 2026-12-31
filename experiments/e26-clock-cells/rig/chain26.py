@@ -13,8 +13,9 @@ E24's chainlib.py (sealed, start, sha-write, sha-check, cal-dirs) is used as it 
          difference exceeds PRED's n1_thresholds[POINT][ARM][class] (ms: the largest difference between E24's
          calibration seeds 1-5 for that class, committed with the seal). OUT gets every class's numbers. Exit 0 every
          class within, 1 a class beyond (each printed), 3 a rig error: no such probe call, no threshold table for
-         POINT/ARM, a class with no threshold or no baseline median. --info (X2's deep and shallow settings, whose N = 1
-         medians are reported, not gated): OUT is written with the thresholds that exist, and the exit is 0 unless the
+         POINT/ARM, a class with no threshold or no baseline median (OUT's "missing"). A class with fewer
+         than 20 ok calls is not judged: OUT lists it under "unjudged" with its count. --info (X2's deep and
+         shallow settings, whose N = 1 medians are reported, not gated): OUT is written with the thresholds that exist, and the exit is 0 unless the
          probes cannot be read.
   python3 chain26.py manip SETTING RUNG_DIR OUT
       -> SPEC §6.4's manipulation check on the rung's cpuidle-start.json and cpuidle-end.json (analysis/cstates.py
@@ -126,6 +127,11 @@ def cmd_n1check(argv):
         rig_error("no n1_thresholds.%s.%s in %s (the threshold table is committed with the seal)"
                   % (a.point, a.arm, a.pred))
     table = table or {}
+    counts = {}
+    for c in holds.window_ok_calls(calls):
+        counts[c.get("class")] = counts.get(c.get("class"), 0) + 1
+    unjudged = [{"class": k, "ok_calls": counts[k], "why": "fewer than %d in-window ok calls" % MIN_CLASS_CALLS}
+                for k in sorted(counts, key=str) if k not in meds]
     rows, beyond, missing = {}, [], []
     for cls in sorted(meds):
         b, t = base.get(cls), table.get(cls)
@@ -137,7 +143,7 @@ def cmd_n1check(argv):
         if b is None or t is None:
             missing.append(cls)
     dump({"point": a.point, "arm": a.arm, "baseline": a.baseline, "dirs": a.dirs, "min_class_calls": MIN_CLASS_CALLS,
-          "info": a.info, "classes": rows, "beyond": beyond, "unjudged": missing}, a.out)
+          "info": a.info, "classes": rows, "beyond": beyond, "missing": missing, "unjudged": unjudged}, a.out)
     if a.info:
         print("info: %d classes (%s)" % (len(rows), a.out))
         return

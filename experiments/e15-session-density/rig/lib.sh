@@ -476,6 +476,33 @@ die() {
 }
 utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+# e15_pin_bad KHZ: rung.sh's pin check (E24's pin2700, E26's pinned points; see rung.sh): prints " policyN MIN-MAX" for
+# every cpufreq policy under E15_SYS (default /sys) not at scaling_min_freq = scaling_max_freq = KHZ, or " no cpufreq
+# policy under ..." when none is read; nothing when the clock is pinned. Under E26=1 a policy whose CPUs are all offline
+# (SMT off) is skipped, as E24's turbo.sh offline() skips it (affected_cpus unreadable, or every CPU it names reading
+# online 0; no affected_cpus file counts as online). E26's chain.sh runs it at bring-up's X1 dry run.
+e15_pin_bad() {
+  local pol pmin pmax c pol_cpus pol_off bad="" n=0 sys=${E15_SYS:-/sys}
+  for pol in "$sys"/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$pol" ] || continue
+    if [ "${E26:-}" = 1 ] && [ -e "$pol/affected_cpus" ]; then
+      pol_off=1
+      if pol_cpus=$(cat "$pol/affected_cpus" 2>/dev/null); then
+        for c in $pol_cpus; do
+          [ "$(cat "$sys/devices/system/cpu/cpu$c/online" 2>/dev/null || echo 1)" = 0 ] || pol_off=0
+        done
+      fi
+      [ "$pol_off" = 0 ] || continue
+    fi
+    n=$((n + 1))
+    pmin=$(cat "$pol/scaling_min_freq" 2>/dev/null || echo unreadable)
+    pmax=$(cat "$pol/scaling_max_freq" 2>/dev/null || echo unreadable)
+    [ "$pmin $pmax" = "$1 $1" ] || bad+=" ${pol##*/} $pmin-$pmax"
+  done
+  [ "$n" -gt 0 ] || bad=" no cpufreq policy under $sys/devices/system/cpu/cpufreq"
+  printf '%s' "$bad"
+}
+
 # --- guards ----------------------------------------------------------------------------------
 
 # _lexical_path PATH: absolute, with . and .. resolved lexically (portable: no realpath -m).

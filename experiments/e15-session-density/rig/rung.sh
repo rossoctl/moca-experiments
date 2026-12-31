@@ -140,25 +140,7 @@ esac
 # affected_cpus unreadable, or every CPU it names reading online 0; no affected_cpus file counts as online). With E26
 # unset every policy is read, as before.
 if [ -n "${E15_P_PIN_KHZ:-}" ]; then
-  pin_bad=""
-  pin_n=0
-  for pol in "${E15_SYS:-/sys}"/devices/system/cpu/cpufreq/policy*; do
-    [ -d "$pol" ] || continue
-    if [ "${E26:-}" = 1 ] && [ -e "$pol/affected_cpus" ]; then
-      pol_off=1
-      if pol_cpus=$(cat "$pol/affected_cpus" 2>/dev/null); then
-        for c in $pol_cpus; do
-          [ "$(cat "${E15_SYS:-/sys}/devices/system/cpu/cpu$c/online" 2>/dev/null || echo 1)" = 0 ] || pol_off=0
-        done
-      fi
-      [ "$pol_off" = 0 ] || continue
-    fi
-    pin_n=$((pin_n + 1))
-    pmin=$(cat "$pol/scaling_min_freq" 2>/dev/null || echo unreadable)
-    pmax=$(cat "$pol/scaling_max_freq" 2>/dev/null || echo unreadable)
-    [ "$pmin $pmax" = "$E15_P_PIN_KHZ $E15_P_PIN_KHZ" ] || pin_bad+=" ${pol##*/} $pmin-$pmax"
-  done
-  [ "$pin_n" -gt 0 ] || pin_bad=" no cpufreq policy under ${E15_SYS:-/sys}/devices/system/cpu/cpufreq"
+  pin_bad=$(e15_pin_bad "$E15_P_PIN_KHZ")
   [ -z "$pin_bad" ] || {
     echo "rung.sh: POINT $POINT runs only with the clock pinned at $E15_P_PIN_KHZ kHz (every cpufreq policy's scaling_min_freq = scaling_max_freq; cell A′, chain.sh Ap's turbo.sh pin), got:$pin_bad" >&2
     exit 2
