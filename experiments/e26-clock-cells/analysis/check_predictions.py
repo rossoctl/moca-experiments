@@ -8,27 +8,31 @@ E24's check_predictions.py is the model. The file (rig/chain.sh reads the four f
 n1_thresholds[POINT][ARM][CLASS] through E24's chainlib.py and chain26.py):
 
     {"m_sealed", "full_sealed", "capped_sealed", "cprime_sealed": bool,
-     "M": {"file", "sha256", "scored_on", "not_scored_on", "arm_names"},        model M (SPEC §7), by reference
+     "M": {"file", "sha256", "extensions": {"H"|"X1off": {"file", "sha256"}}, "scored_on", "not_scored_on",
+           "arm_names"},                                                      model M (SPEC §7), by reference (R26)
      "cells": {"H"|"D"|"Cp": {ARM: {"range": [lo, hi], "n_star": N, "label"}}},   the hand-written set (§10)
      "Cp_q1": {"resident_first_fail_memory_host": bool, "order": [ARM x 3]},     C′'s Q1 (§6.1)
      "T": {...T1, T2, T3...}, "H": {"readings": {VM ARM: H1|H2|H3}, "mde"}, "X1": {...}, "X2": {...},
      "n1_thresholds": {POINT: {ARM: {CLASS: ms}}}}
 
-Seals (SPEC §8): m_sealed first (every other flag needs it); full_sealed: T's A rungs (T1, T3 in A), H and X1;
-capped_sealed: T's C rungs (T2, T3 in C), X2 and D; cprime_sealed: C′. M.file is relative to this experiment's dir
-(experiments/e26-clock-cells). A flag that is true requires its part's values
-(a null is an error); a value filled in before its seal is checked as usual. T's, X1's and X2's predictions are
-SPEC §6's own claims, written in the template with their thresholds; their flag seals them.
+Seals (SPEC §8): m_sealed first (every other flag needs it). It pins M's base file (cells D and Cp) by M.sha256, and
+that file may not change afterwards; M's H and X1off extensions are their own files under M.extensions, each checked
+at full_sealed (ruling R26). full_sealed: T's A rungs (T1, T3 in A), H and X1; capped_sealed: T's C rungs (T2, T3 in
+C), X2 and D; cprime_sealed: C′. M's files are relative to this experiment's dir (experiments/e26-clock-cells). A flag
+that is true requires its part's values (a null is an error), and the rule block and T's, X1's and X2's constants must
+equal the code's (constant_errors); a value filled in before its seal is checked as usual. T's, X1's and X2's
+predictions are SPEC §6's own claims, written in the template with their thresholds; their flag seals them.
 
 Scoring (score_part, scorecard): a unit whose flag is false is refused (Unsealed; the scorecard says "unsealed"), and
 nothing is scored while the file is not valid. M is scored only on D, C′, H and X1's SMT-off rungs (M_SCORED), never
 on T, X2-base or X1's SMT-on baselines (M_NOT_SCORED, SPEC §2, §7), and on a cell only once that cell's part is sealed.
 X2's predictions are scored only for settings whose manipulation check passed (SPEC §6.4).
 
-Ranges score as in E24, extended to E26's measured range [lo, hi] (verdict.ladder_range): in when the two ranges share
-a rung; out with the signed number of ladder steps from the predicted range's nearer end to the measured one's (a
-missing lo, no hold rung, counts as one step below the ladder; a measured range with no labelled rung is censored, its
-steps "at least").
+N* differences are measured − predicted throughout. Ranges score as in E24, extended to E26's measured range
+[lo, hi] (verdict.ladder_range): in when the two ranges share a rung; out with the signed number of ladder steps from
+the predicted range's nearer end to the measured one's (a missing lo, no hold rung, or M's below_ladder counts as one
+step below the ladder; a measured range with no labelled rung is censored, its steps "at least"). A labelled rung
+with no label (ruling R27: none from E24's verdicts or label.py) scores its label tests "not tested".
 """
 import hashlib
 import json
@@ -39,6 +43,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 E26_DIR = os.path.normpath(os.path.join(HERE, ".."))
 DEFAULT = os.path.join(E26_DIR, "predictions.json")
+CHAIN_SH = os.path.join(E26_DIR, "rig", "chain.sh")
 
 ARMS3 = ("e24-resident", "e24-sbx", "e24-lease")
 HOST_ARM = "e26-host"
@@ -79,6 +84,8 @@ BUDGET_ARM = "e24-lease"
 H_READINGS = ("H1", "H2", "H3")
 M_SCORED = ("D", "Cp", "H", "X1off")
 M_NOT_SCORED = ("T", "X2base", "X1on")
+M_BASE_CELLS = ("D", "Cp")  # ruling R26: pinned by M.sha256 at m_sealed
+M_EXTENSIONS = {"H": "full_sealed", "X1off": "full_sealed"}  # each its own file and sha256, sealed with its part
 M_CELL_SEAL = {"D": "capped_sealed", "Cp": "cprime_sealed", "H": "full_sealed", "X1off": "full_sealed"}
 UNITS = ("M", "T1", "T3A", "H", "X1", "T2", "T3C", "X2", "D", "Cp")
 SEAL_OF = {"M": "m_sealed", "T1": "full_sealed", "T3A": "full_sealed", "H": "full_sealed", "X1": "full_sealed",
@@ -145,27 +152,41 @@ def _unfilled(x):
     return x is None or (isinstance(x, dict) and all(x.get(k) is None for k in ("range", "n_star", "label")))
 
 
-def _m_errors(pred, base, full):
-    m = pred.get("M") or {}
-    f, want = m.get("file"), m.get("sha256")
+def _sealed_file_errors(where, entry, base, cells):
+    """Errors for one sealed M file: entry {"file", "sha256"} (relative to base, or absolute) whose sha256 must match
+    and whose cells (each present, not pending) must be there."""
+    entry = entry or {}
+    f, want = entry.get("file"), entry.get("sha256")
     if not f:
-        return ["M.file is missing"]
+        return ["%s.file is missing" % where]
     path = os.path.join(base, f)
     if not os.path.isfile(path):
-        return ["M.file %s does not exist" % path]
+        return ["%s.file %s does not exist" % (where, path)]
     if not (isinstance(want, str) and re.fullmatch(r"[0-9a-f]{64}", want)):
-        return ["M.sha256 %r must be the sealed file's sha256" % (want,)]
+        return ["%s.sha256 %r must be the sealed file's sha256" % (where, want)]
     if sha256(path) != want:
-        return ["M.sha256: %s has changed since the seal (%s, sealed %s)" % (f, sha256(path), want)]
-    cells = _load(path).get("cells") or {}
+        return ["%s.sha256: %s has changed since its seal (now %s, sealed %s)" % (where, f, sha256(path), want)]
+    got_cells = _load(path).get("cells") or {}
     errs = []
-    for c in ("D", "Cp", "H") + (("X1off",) if full else ()):
-        got = cells.get(c)
+    for c in cells:
+        got = got_cells.get(c)
         if not isinstance(got, dict) or not got:
-            errs.append("M (%s): no cell %s: M predicts it before its seal (SPEC §7)" % (f, c))
+            errs.append("%s (%s): no cell %s: M predicts it before its seal (SPEC §7)" % (where, f, c))
             continue
-        errs += ["M (%s): cells.%s.%s is pending: %s" % (f, c, a, x["pending"]) for a, x in sorted(got.items())
+        errs += ["%s (%s): cells.%s.%s is pending: %s" % (where, f, c, a, x["pending"]) for a, x in sorted(got.items())
                  if isinstance(x, dict) and x.get("pending")]
+    return errs
+
+
+def _m_errors(pred, base, flag):
+    """Ruling R26: M's base file (cells D and Cp, the shipped-clock form) is pinned by M.sha256 at m_sealed and may
+    never change after it; each extension (M_EXTENSIONS: H, X1off) is its own file and sha256 under M.extensions,
+    checked at its part's flag (SPEC §7: "extensions, each sealed before its part")."""
+    m = pred.get("M") or {}
+    errs = _sealed_file_errors("M", m, base, M_BASE_CELLS)
+    for c, seal in M_EXTENSIONS.items():
+        if flag[seal]:
+            errs += _sealed_file_errors("M.extensions.%s" % c, (m.get("extensions") or {}).get(c), base, (c,))
     return errs
 
 
@@ -182,6 +203,63 @@ def _n1_errors(pred, point):
     return errs
 
 
+def _chain_arrays(path=CHAIN_SH):
+    """chain.sh's NAME=(...) arrays, as written there."""
+    with open(path) as fh:
+        src = fh.read()
+    return {m.group(1): m.group(2).split() for m in re.finditer(r"^([A-Z0-9_]+)=\(([^)]*)\)", src, re.M)}
+
+
+def _rung_seeds(words):
+    out = {}
+    for w in words:
+        n, seed = w.split(":")
+        out.setdefault(n, []).append(int(seed))
+    return out
+
+
+def constant_errors(pred):
+    """At a seal: predictions.json's rule block and T's, X1's and X2's constants must equal what the code applies
+    (cluster.py's rule, verdict.py's T seeds, chain.sh's ladders and rungs, chain26.py's manipulation check), so a
+    sealed number is the one the readings use."""
+    import cluster  # noqa: E402  (E24's code by path: loaded only here)
+    import verdict
+    sys.path.insert(0, os.path.join(E26_DIR, "rig"))
+    import chain26
+    r = pred.get("rule") or {}
+    want = {"tail_limit": cluster.LIMIT, "long_ms": cluster.rule.LONG_MS, "min_class_long_calls": cluster.MIN_CLASS,
+            "bootstrap_draws": cluster.DRAWS, "rng_seed": cluster.SEED, "interval_percentiles": list(cluster.CI),
+            "equivalence_percentiles": list(cluster.EQ_CI), "equivalence_delta": cluster.DELTA}
+    errs = ["rule.%s %r is not the code's %r (cluster.py)" % (k, r.get(k), v) for k, v in want.items()
+            if r.get(k) != v]
+    ch = _chain_arrays()
+    t = (pred.get("T") or {}).get("cells") or {}
+    for cell, arr in (("A", "LADDER_TA"), ("C", "LADDER_TC")):
+        x = t.get(cell) or {}
+        if x.get("ladder") != [int(v) for v in ch[arr]]:
+            errs.append("T.cells.%s.ladder %r is not chain.sh's %s" % (cell, x.get("ladder"), arr))
+        if x.get("seeds") != verdict.SEEDS["T"]:
+            errs.append("T.cells.%s.seeds %r is not verdict.py's %r" % (cell, x.get("seeds"), verdict.SEEDS["T"]))
+    x1 = pred.get("X1") or {}
+    for side, arr in (("off", "X1_OFF"), ("on", "X1_ON")):
+        if (x1.get(side) or {}).get("rungs") != _rung_seeds(ch[arr]):
+            errs.append("X1.%s.rungs %r is not chain.sh's %s" % (side, (x1.get(side) or {}).get("rungs"), arr))
+    x2 = pred.get("X2") or {}
+    rs = _rung_seeds(ch["X2_RUNS"])
+    if [str(x2.get("n"))] != list(rs) or x2.get("seeds") != rs.get(str(x2.get("n"))):
+        errs.append("X2.n %r / X2.seeds %r are not chain.sh's X2_RUNS %s" % (x2.get("n"), x2.get("seeds"),
+                                                                             ch["X2_RUNS"]))
+    if sorted((x2.get("settings") or {})) != sorted(ch["X2_SETTINGS"]):
+        errs.append("X2.settings %r are not chain.sh's X2_SETTINGS" % sorted(x2.get("settings") or {}))
+    man = x2.get("manipulation") or {}
+    for k, states in (("deep", chain26.DEEP_OFF), ("shallow", chain26.SHALLOW_OFF)):
+        got = man.get(k) or {}
+        if tuple(got.get("states") or ()) != states or got.get("max_share") != chain26.MANIP_MAX:
+            errs.append("X2.manipulation.%s %r is not chain26.py's (%s under %s)" % (k, got, "+".join(states),
+                                                                                    chain26.MANIP_MAX))
+    return errs
+
+
 def check_predictions(pred, base=E26_DIR):
     """[error, ...] for pred (the parsed predictions.json); empty means valid. base: the dir M.file is relative to."""
     if not isinstance(pred, dict):
@@ -192,8 +270,10 @@ def check_predictions(pred, base=E26_DIR):
     flag = {k: pred[k] for k in FLAGS}
     errs += ["%s needs m_sealed: M is sealed before anything else (SPEC §8, §10)" % k
              for k in FLAGS[1:] if flag[k] and not flag["m_sealed"]]
+    if any(flag.values()):
+        errs += constant_errors(pred)
     if flag["m_sealed"]:
-        errs += _m_errors(pred, base, flag["full_sealed"])
+        errs += _m_errors(pred, base, flag)
     cells = pred.get("cells") or {}
     for c in HAND_CELLS:
         sealed = flag[PARTS[c]["seal"]]
@@ -226,9 +306,11 @@ def _idx(ladder, n):
     return ladder.index(n) if n is not None else -1
 
 
-def score_range(rng, meas_range, ladder):
-    """{"in", "steps"}: predicted [lo, hi] against the measured {"lo", "hi", "labelled"} (see the module docstring)."""
-    i, j = ladder.index(rng[0]), ladder.index(rng[1])
+def score_range(rng, meas_range, ladder, below=False):
+    """{"in", "steps"}: predicted [lo, hi] against the measured {"lo", "hi", "labelled"} (see the module docstring).
+    below: the prediction is below the ladder (M's below_ladder; rng is then not read): one step below its first
+    rung, as a measured range with no hold."""
+    i, j = (-1, -1) if below else (ladder.index(rng[0]), ladder.index(rng[1]))
     hi, lo = _idx(ladder, meas_range.get("hi")), _idx(ladder, meas_range.get("lo"))
     if lo <= j and hi >= i:
         return {"in": True, "steps": 0}
@@ -247,13 +329,15 @@ def widen(interval, ladder):
     stays None."""
     segs = list(zip(ladder, ladder[1:]))
 
-    def width(b, down):
-        for a, c in (reversed(segs) if not down else segs):
-            if (a <= b < c) if down else (a < b <= c):
+    def width(b, upper):
+        """The width of the segment containing b; at a rung, the segment above it when upper (the hi bound moves
+        up), else the one below (the lo bound moves down)."""
+        for a, c in (segs if upper else reversed(segs)):
+            if (a <= b < c) if upper else (a < b <= c):
                 return c - a
         return (segs[0][1] - segs[0][0]) if b <= ladder[0] else (segs[-1][1] - segs[-1][0])
     lo, hi = interval
-    return [None if lo is None else lo - width(lo, False), None if hi is None else hi + width(hi, True)]
+    return [None if lo is None else lo - width(lo, upper=False), None if hi is None else hi + width(hi, upper=True)]
 
 
 def _measured_cell(meas, key, arm):
@@ -277,6 +361,7 @@ def _hand_rows(pred_cells, meas, key, arms):
         row["measured"] = {"range": m["range"], "n_star": m["n_star"], "label": m["label"], "censored": _censored(m)}
         row["range_score"] = score_range(p["range"], m["range"], lad)
         row["label_score"] = ("not tested (censored: no failure to label)" if _censored(m) else
+                              "not tested (the labelled rung has no label)" if m["label"] is None else
                               "in" if m["label"] == p.get("label") else "out")
         if m["n_star"].get("n") is not None:
             row["n_star_diff"] = m["n_star"]["n"] - p["n_star"]
@@ -478,7 +563,8 @@ def _score_cp(pred, meas):
     q1 = pred["Cp_q1"]
     res = _measured_cell(meas, "Cp", "e24-resident")
     want = q1["resident_first_fail_memory_host"]
-    got = None if res is None or _censored(res) else res["label"] == "memory_host"
+    # no failed rung, or a labelled rung whose label cannot be computed (ruling R27): not tested, never False
+    got = None if res is None or _censored(res) or res["label"] is None else res["label"] == "memory_host"
     mh = {"predicted": want, "measured": got, "outcome": NOT_TESTED if got is None else HOLDS if got == want else FAILS}
     lad = PARTS["Cp"]["ladder"]
     keys = {}
@@ -502,14 +588,14 @@ def _m_arm(pred, arm):
     return (pred.get("M") or {}).get("arm_names", {}).get(arm, arm)
 
 
-def _score_m(pred, meas, m_pred):
-    cells = (m_pred or {}).get("cells") or {}
+def _score_m(pred, meas, src):
+    """src: {cell: the M file (parsed) that predicts it} (m_sources)."""
     rows = []
     for c in M_SCORED:  # never M_NOT_SCORED: they repeat E24's conditions (SPEC §7)
         sealed = pred.get(M_CELL_SEAL[c]) is True
         arms = FIXED[c]["arms"] if c in FIXED else PARTS[c]["arms"]
         for a in arms:
-            mp = (cells.get(c) or {}).get(_m_arm(pred, a))
+            mp = (((src.get(c) or {}).get("cells") or {}).get(c) or {}).get(_m_arm(pred, a))
             row = {"cell": c, "arm": a, "predicted": mp, "steps": None}
             if not sealed:
                 row["score"] = "not scored: part unsealed"
@@ -527,7 +613,7 @@ def _score_m_ladder(meas, c, a, mp):
     m = _measured_cell(meas, c, a)
     if m is None:
         return {"score": "not run"}
-    s = score_range(mp["range"], m["range"], PARTS[c]["ladder"])
+    s = score_range(mp["range"], m["range"], PARTS[c]["ladder"], below=mp.get("below_ladder") is True)
     ns = m["n_star"]
     mn = mp.get("n_star")
     inside = None
@@ -535,7 +621,7 @@ def _score_m_ladder(meas, c, a, mp):
         inside = ns["lo"] <= mn <= ns["hi"]
     return {"score": fmt_score(s, _censored(m)), "steps": s["steps"], "measured": m["range"], "n_star": ns,
             "n_star_m": mn, "n_star_m_censored": mp.get("censored"),
-            "n_star_diff": None if mn is None or ns.get("n") is None else mn - ns["n"], "n_star_inside": inside,
+            "n_star_diff": None if mn is None or ns.get("n") is None else ns["n"] - mn, "n_star_inside": inside,
             "label_m": mp.get("label"), "label": m["label"]}
 
 
@@ -554,9 +640,22 @@ def _score_m_fixed(meas, c, a, mp):
             "rungs": rungs}
 
 
-def _m_file(pred, base):
-    f = (pred.get("M") or {}).get("file")
-    return _load(os.path.join(base, f)) if f and os.path.isfile(os.path.join(base, f)) else None
+def m_sources(pred, base=E26_DIR):
+    """{cell: the parsed M file that predicts it}: the base file for M_BASE_CELLS, each extension's file for its
+    cell; a cell whose file is not given or missing is absent (scored as pending)."""
+    m = pred.get("M") or {}
+    entries = dict({c: m for c in M_BASE_CELLS}, **{c: (m.get("extensions") or {}).get(c) or {}
+                                                     for c in M_EXTENSIONS})
+    out, cache = {}, {}
+    for c, e in entries.items():
+        f = e.get("file")
+        if not f or not os.path.isfile(os.path.join(base, f)):
+            continue
+        p = os.path.join(base, f)
+        if p not in cache:
+            cache[p] = _load(p)
+        out[c] = cache[p]
+    return out
 
 
 def score_part(pred, meas, unit, m_pred=None, base=E26_DIR):
@@ -566,7 +665,8 @@ def score_part(pred, meas, unit, m_pred=None, base=E26_DIR):
     if pred.get(flag) is not True:
         raise Unsealed("%s: %s is false: its predictions are not scored (SPEC §10)" % (unit, flag))
     if unit == "M":
-        return _score_m(pred, meas, m_pred if m_pred is not None else _m_file(pred, base))
+        src = {c: m_pred for c in M_SCORED} if m_pred is not None else m_sources(pred, base)
+        return _score_m(pred, meas, src)
     if unit in ("T1", "T2"):
         return _score_t_eq(pred, meas, unit)
     if unit in ("T3A", "T3C"):

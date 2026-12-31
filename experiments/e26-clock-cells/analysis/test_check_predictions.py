@@ -55,6 +55,8 @@ def filled(flags=FLAGS):
     p["H"]["readings"] = {"e24-resident": "H1", "e24-sbx": "H2", "e24-lease": "H1"}
     p["M"]["file"] = os.path.relpath(M_MINI, E26)
     p["M"]["sha256"] = C.sha256(M_MINI)
+    for c in C.M_EXTENSIONS:  # the mini M holds the extensions' cells too
+        p["M"]["extensions"][c].update(file=os.path.relpath(M_MINI, E26), sha256=C.sha256(M_MINI))
     classes = ("build", "read")
     p["n1_thresholds"] = {pt: {a: {c: 10.0 for c in classes} for a in C.ARMS3}
                           for pt in ("default", "lowduty", "pin2700")}
@@ -184,6 +186,68 @@ def test_sealed_flags_require_their_values():
     assert C.check_predictions(filled(), base=E26) == []
 
 
+def test_sealed_constants_equal_the_codes():
+    """At a seal the rule block and T's, X1's and X2's constants must be what cluster.py, verdict.py, chain.sh and
+    chain26.py apply."""
+    assert C.constant_errors(template()) == []
+    t = template()
+    t["rule"]["equivalence_delta"] = 0.03
+    assert C.check_predictions(t, base=E26) == []  # unsealed: not checked
+    for path, bad, want in ((("rule", "equivalence_delta"), 0.03, "rule.equivalence_delta"),
+                            (("rule", "bootstrap_draws"), 500, "rule.bootstrap_draws"),
+                            (("rule", "tail_limit"), 1.2, "rule.tail_limit"),
+                            (("T", "cells", "A", "ladder"), [160, 192, 256], "T.cells.A.ladder"),
+                            (("T", "cells", "C", "seeds"), [1, 2, 3], "T.cells.C.seeds"),
+                            (("X1", "off", "rungs"), {"448": [1]}, "X1.off.rungs"),
+                            (("X2", "seeds"), [1], "X2.n"),
+                            (("X2", "manipulation", "deep", "max_share"), 0.1, "X2.manipulation.deep")):
+        p = filled(("m_sealed",))
+        x = p
+        for k in path[:-1]:
+            x = x[k]
+        x[path[-1]] = bad
+        errs = C.check_predictions(p, base=E26)
+        assert any(e.startswith(want) for e in errs), (path, errs)
+
+
+def test_m_base_pinned_extensions_sealed_with_their_part(tmp_path):
+    """Ruling R26: M's base file (D, Cp) is fixed at m_sealed; H and X1off come later as their own files."""
+    m = load(M_MINI)
+    base = {"experiment": "E26", "model": "M", "cells": {c: m["cells"][c] for c in ("D", "Cp")}}
+    bp = tmp_path / "predictions-M.json"
+    bp.write_text(json.dumps(base))
+    p = filled(("m_sealed",))
+    p["M"].update(file=str(bp), sha256=C.sha256(str(bp)))
+    for c in C.M_EXTENSIONS:
+        p["M"]["extensions"][c] = {"file": None, "sha256": None}
+    assert C.check_predictions(p, base=E26) == []  # m_sealed alone: no extension needed yet
+    # the extensions are added later, in their own files: the base sha does not move
+    sealed_base = p["M"]["sha256"]
+    for c in C.M_EXTENSIONS:
+        ep = tmp_path / ("predictions-M-%s.json" % c)
+        ep.write_text(json.dumps({"experiment": "E26", "model": "M", "extension": c, "cells": {c: m["cells"][c]}}))
+        p["M"]["extensions"][c] = {"file": str(ep), "sha256": C.sha256(str(ep))}
+    p["full_sealed"] = True
+    assert C.check_predictions(p, base=E26) == [] and p["M"]["sha256"] == sealed_base
+    src = C.m_sources(p, base=E26)
+    assert set(src) == {"D", "Cp", "H", "X1off"} and "H" not in src["D"]["cells"]
+    # an extension missing at full_sealed
+    q = copy.deepcopy(p)
+    q["M"]["extensions"]["X1off"] = {"file": None, "sha256": None}
+    assert any(e.startswith("M.extensions.X1off.file") for e in C.check_predictions(q, base=E26))
+    # an extension that is pending in its file
+    ep = tmp_path / "predictions-M-H.json"
+    ep.write_text(json.dumps({"cells": {"H": {"host": {"pending": "no planned inputs"}}}}))
+    q = copy.deepcopy(p)
+    q["M"]["extensions"]["H"] = {"file": str(ep), "sha256": C.sha256(str(ep))}
+    assert any("M.extensions.H" in e and "pending" in e for e in C.check_predictions(q, base=E26))
+    # the base tampered with after m_sealed (an extension written into it, say): an error
+    base["cells"]["H"] = m["cells"]["H"]
+    bp.write_text(json.dumps(base))
+    errs = C.check_predictions(p, base=E26)
+    assert any(e.startswith("M.sha256") and "changed since its seal" in e for e in errs), errs
+
+
 # --- scoring ---------------------------------------------------------------------------------------------------------
 
 def test_checker_refuses_unsealed_part_scoring(meas, m_pred):
@@ -243,6 +307,7 @@ def test_t3_widened_by_one_ladder_step(meas, m_pred):
     assert C.widen([193, 242], lad) == [129, 306]  # both bounds in the 192-256 segment (64)
     assert C.widen([201, None], lad) == [137, None]  # an open bound stays open
     assert C.widen([100, 330], lad) == [68, 394]  # beyond the ladder: the end segments' widths (32, 64)
+    assert C.widen([192, 256], lad) == [160, 320]  # at a rung: lo moves by the segment below, hi by the one above
     t3 = C.score_part(filled(), meas, "T3A", m_pred)
     by = {r["arm"]: r for r in t3["arms"]}
     assert by["e24-sbx"]["window"] == [129, 306] and by["e24-sbx"]["inside"] is True
@@ -358,10 +423,30 @@ def test_hand_written_cells_and_q1(meas, m_pred):
         "in": False, "steps": -2}
     assert C.score_range([256, 320], {"lo": None, "hi": None, "labelled": 256}, C.PARTS["D"]["ladder"]) == {
         "in": False, "steps": -1}  # the ladder's first rung failed
+    lad = C.PARTS["D"]["ladder"]
+    assert C.score_range([256, 256], {"lo": 320, "hi": 320, "labelled": 384}, lad, below=True) == {
+        "in": False, "steps": 2}  # M's below_ladder: one step below 256
+    assert C.score_range([256, 256], {"lo": None, "hi": None, "labelled": 256}, lad, below=True) == {
+        "in": True, "steps": 0}
+    assert by["e24-resident"]["n_star_diff"] == pytest.approx(
+        by["e24-resident"]["measured"]["n_star"]["n"] - 420.0)  # measured − predicted
     cp = C.score_part(filled(), meas, "Cp", m_pred)
     assert cp["q1"]["memory_host"] == {"predicted": True, "measured": True, "outcome": "holds"}
     assert cp["q1"]["order"]["measured"] == ["e24-resident", "e24-lease", "e24-sbx"]
     assert cp["q1"]["order"]["outcome"] == "holds"
+
+
+def test_unlabelled_labelled_rung_is_not_tested(meas, m_pred):
+    """Ruling R27: a labelled rung whose label cannot be computed scores not tested, never False or out."""
+    m2 = copy.deepcopy(meas)
+    m2["ladders"]["Cp"]["e24-resident"]["label"] = None
+    cp = C.score_part(filled(), m2, "Cp", m_pred)
+    assert cp["q1"]["memory_host"] == {"predicted": True, "measured": None, "outcome": "not tested"}
+    by = {r["arm"]: r for r in cp["arms"]}
+    assert by["e24-resident"]["label_score"].startswith("not tested")
+    m2["ladders"]["D"]["e24-sbx"]["label"] = None
+    by = {r["arm"]: r for r in C.score_part(filled(), m2, "D", m_pred)["arms"]}
+    assert by["e24-sbx"]["label_score"].startswith("not tested")
 
 
 def test_make_thresholds_on_fixture(tmp_path):

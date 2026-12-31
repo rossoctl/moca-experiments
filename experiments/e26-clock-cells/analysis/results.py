@@ -46,7 +46,8 @@ E24_A_LADDER = [128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024]  # 
 ANCHOR_BASELINE = os.path.join("anchor", "e24-resident", "N1", "baseline.json")
 LIB = {"e15": os.path.normpath(os.path.join(HERE, "..", "..", "e15-session-density", "commands", "library.json")),
        "pin": os.path.normpath(os.path.join(HERE, "..", "..", "e24-density-model", "library", "library-pin2700.json"))}
-ANCHOR_SETS = {"TA": CP.PARTS["TA"], "D": CP.PARTS["D"], "E24 A": {"clock": "shipped", "host": "full"}}
+ANCHOR_SETS = {"TA": CP.PARTS["TA"], "D": CP.PARTS["D"],
+               "E24 A": {"clock": "shipped", "host": "full", "ladder": E24_A_LADDER}}
 RESIDENT = "e24-resident"
 RESIDENT_NOTE = ("e24-resident is E24's `resident-inf` arm: lease level 1, every process killed after each command "
                  "(SPEC §2); its figures are not those of a sandbox that keeps its processes.")
@@ -153,12 +154,16 @@ def rung_summary(runs, n, rd, base_khz):
     sub = [holds.added_ms(c) for c in ok if c["planned_dur_ms"] < rule.LONG_MS]
     mems = [(r.get("mem") or {}).get("session_mib_per_session") for r in rows]
     fails = [x["label"] for x in e24 if x["holds"] is False and x["label"]]
+    lab, how = (max(fails, key=fails.count), "E24 verdict") if fails else (None, None)
+    if lab is None and rd["reading"] == V.FAIL:
+        lab = rung_label(dirs)
+        how = "label.py" if lab else None
     return {
         "n": n, "reading": rd["reading"], "seeds": rd["seeds"], "dirs": [os.path.relpath(d, runs) for d in dirs],
         "group": cl.get("group"), "p95": cl.get("p95"), "lo": cl.get("lo"), "hi": cl.get("hi"),
         "call_lo": cl.get("call_lo"), "call_hi": cl.get("call_hi"), "clusters": cl.get("clusters"),
         "nontail_fail_seeds": rd.get("nontail_fail_seeds"), "e24": e24,
-        "label": max(fails, key=fails.count) if fails else None,
+        "label": lab, "label_source": how,
         "host_cpu": _med([r["host_cpu"] for r in rows]), "occ_lo": _med([r["occ_lo"] for r in rows]),
         "occ_hi": _med([r["occ_hi"] for r in rows]), "psi_p95": _med([r["psi_p95"] for r in rows]),
         "mem_avail_min_mib": min([r["mem_avail_min_mib"] for r in rows if r["mem_avail_min_mib"] is not None],
@@ -170,6 +175,23 @@ def rung_summary(runs, n, rd, base_khz):
         "class_p95_ms": {k: holds.percentile(v, 95) for k, v in by.items()},
         "subsec_p95_ms": holds.percentile(sub, 95) if sub else None,
     }
+
+
+def rung_label(dirs):
+    """Ruling R27: E24 §4.2's label computed on the rung's own seeds (E24's label.label on each seed's record, params
+    and samples), the mode (ties: the first seed's); for a rung the session-cluster reading fails where no seed's E24
+    verdict failed, so no verdict carries a label. None when no seed can be read."""
+    got = []
+    for d in dirs:
+        try:
+            rec = judge._read_json(os.path.join(d, "record.json"))
+            params = judge._read_json(os.path.join(d, "params.json"))
+            samples = judge._read_jsonl(judge._samples_path(d))
+            got.append(T.label_mod.label(rec, params, samples)["label"])
+        except (judge.RigError, OSError, ValueError, KeyError, TypeError):
+            continue
+    got = [x for x in got if x]
+    return max(got, key=got.count) if got else None
 
 
 def _mean(xs):
@@ -431,20 +453,25 @@ def score_section(card, pred):
             out += ["not scored: the predictions file is not valid (%d error(s); first: %s)"
                     % (len(x["invalid"]), x["invalid"][0]), ""]
             continue
-        out += SCORERS[u](x)
+        out += SCORERS[u](x, pred)
     return out
 
 
-def _sc_m(x):
+def _cell_spec(cell):
+    return CP.PARTS.get(cell) or CP.FIXED[cell]
+
+
+def _sc_m(x, pred):
     rows = []
     for r in x["rows"]:
+        cond = conditions(_cell_spec(r["cell"]))
         if "rungs" in r:
             for n, v in sorted(r["rungs"].items()):
                 rows.append([r["cell"], r["arm"], "N=%d p95 %s" % (n, f(v["predicted"], "%.3f")),
                              "p95 %s%s" % (f(v["measured"], "%.3f"), "" if v.get("lo") is None else
                                            " [%.3f–%.3f]" % (v["lo"], v["hi"])),
                              "inside" if v.get("inside") else "outside" if v.get("inside") is False else "-",
-                             "-", "-", "-", "-"])
+                             "-", "-", "-", "-", cond])
             continue
         p = r["predicted"] or {}
         rng = p.get("range")
@@ -452,37 +479,40 @@ def _sc_m(x):
                      "-" if "measured" not in r else fmt_range(r["measured"], CP.PARTS[r["cell"]]["ladder"]),
                      r["score"], f(r.get("n_star_m"), "%.0f") if r.get("n_star_m") is not None else
                      (p.get("censored") or "-"), fmt_nstar(r.get("n_star")),
-                     f(r.get("n_star_diff"), "%+.0f"), "%s / %s" % (r.get("label_m") or "-", r.get("label") or "-")])
+                     f(r.get("n_star_diff"), "%+.0f"), "%s / %s" % (r.get("label_m") or "-", r.get("label") or "-"),
+                     cond])
     return (["M is scored on %s only, never on %s (SPEC §7)." % (", ".join(CP.M_SCORED), ", ".join(x["not_scored_on"])),
-             ""] + table(["cell", "arm", "M", "measured", "score", "M N*", "measured N* [95%]", "N* M − measured",
-                          "label M / measured"], rows))
+             ""] + table(["cell", "arm", "M", "measured", "score", "M N*", "measured N* [95%]", "N* measured − M",
+                          "label M / measured", "rule; clock; host"], rows))
 
 
 def _hand_table(rows, key):
     out = []
     for r in rows:
         p, m = r["predicted"] or {}, r["measured"]
+        cond = conditions(CP.PARTS[key])
         if m is None:
             out.append([key, r["arm"], "%d–%d" % tuple(p["range"]), "not run", "-", f(p.get("n_star"), "%.0f"), "-",
-                        p.get("label") or "-", "-"])
+                        "-", p.get("label") or "-", "-", cond])
             continue
         out.append([key, r["arm"], "%d–%d" % tuple(p["range"]), fmt_range(m["range"], CP.PARTS[key]["ladder"]),
                     CP.fmt_score(r["range_score"], m["censored"]), f(p.get("n_star"), "%.0f"),
-                    fmt_nstar(m["n_star"]), p.get("label") or "-", "%s (%s)" % (r["label_score"], m["label"] or "-")])
+                    fmt_nstar(m["n_star"]), f(r.get("n_star_diff"), "%+.0f"), p.get("label") or "-",
+                    "%s (%s)" % (r["label_score"], m["label"] or "-"), cond])
     return table(["part", "arm", "predicted N_max", "measured N_max", "N_max", "predicted N*", "measured N* [95%]",
-                  "predicted label", "label (measured)"], out)
+                  "N* measured − predicted", "predicted label", "label (measured)", "rule; clock; host"], out)
 
 
-def _sc_eq(x):
+def _sc_eq(x, pred):
     rows = [[str(r["n"]), "%s vs %s" % (r["a"], r["b"]), f(r.get("diff"), "%+.3f"),
              "-" if r.get("lo") is None else "[%+.3f, %+.3f]" % (r["lo"], r["hi"]), r.get("reading") or "not run"]
             for r in x["pairs"]]
     return (["%s: **%s**. δ = %.2f on the difference of pooled worst-group p95, 90%% interval (SPEC §4.2); "
-             "inconclusive is not a tie." % (x["claim"], x["outcome"], cluster.DELTA), ""] +
+             "inconclusive is not a tie." % (x["claim"], x["outcome"], pred["rule"]["equivalence_delta"]), ""] +
             table(["N", "pair (a vs b)", "a − b", "90% interval", "reading"], rows))
 
 
-def _sc_t3(x):
+def _sc_t3(x, pred):
     rows = []
     for r in x["arms"]:
         g = r["gap"]
@@ -494,7 +524,7 @@ def _sc_t3(x):
             table(["arm", "gap analysis N* [call bootstrap]", "widened by one step", "measured N* [95%]", ""], rows))
 
 
-def _sc_h(x):
+def _sc_h(x, pred):
     rows = [[p["arm"], fmt_nstar(p["host"]), fmt_nstar(p["arm_n_star"]), p["reading"],
              f(None if p["tax"] is None else 100 * p["tax"], "%.0f%%"), p["predicted"] or "-", p["score"]]
             for p in x["pairs"]]
@@ -507,18 +537,25 @@ def _sc_h(x):
     return out
 
 
-def _sc_x1(x):
+def _sc_x1(x, pred):
     a, b, fz = x["X1a"], x["X1b"], x["falsify"]
-    return ["- X1a (%s): **%s** (SMT off %s, SMT on %s, SMT-on half-width %s)" % (
+    arm = pred["X1"]["arm"]
+    head = ["X1 on %s, pinned at 2.7 GHz: SMT off (%s) against SMT on (%s); fixed rungs, no N_max (SPEC §2)."
+            % (arm, conditions(CP.FIXED["X1off"]), conditions(CP.FIXED["X1on"])), ""]
+    note = ["", RESIDENT_NOTE] if arm == RESIDENT else []
+    return head + ["- X1a (%s): **%s** (SMT off %s, SMT on %s, SMT-on half-width %s)" % (
         a["claim"], a["outcome"], f(a["off"], "%.3f"), f(a["on"], "%.3f"), f(a.get("half_width"), "%.3f")),
             "- X1b (%s): **%s** (PSI p95 %s)" % (b["claim"], b["outcome"], f(b["psi_p95"], "%.2f")),
             "- falsification test: **%s** (%s; within %.0f%%)" % (fz["outcome"], ", ".join(
                 "%s %s" % (k, f(None if v is None else 100 * v, "%.1f%%")) for k, v in fz["diffs"].items()),
-                100 * fz["within"]), ""]
+                100 * fz["within"])] + note + [""]
 
 
-def _sc_x2(x):
-    out = ["Manipulation check (SPEC §6.4): " + "; ".join(
+def _sc_x2(x, pred):
+    arms = pred["X2"]["arms"]
+    out = ["X2 on %s at N = %d (%s); fixed rungs, no N_max (SPEC §2)." % (
+        ", ".join(arms), pred["X2"]["n"], conditions(CP.FIXED["X2base"])), "",
+        "Manipulation check (SPEC §6.4): " + "; ".join(
         "%s %s (%s under %.0f%% of idle time)" % (s, {True: "passed", False: "FAILED", None: "not read"}[m["pass"]],
                                                   "+".join(m.get("states") or []), 100 * (m.get("max_share") or 0))
         for s, m in x["manipulation"].items()), ""]
@@ -527,14 +564,16 @@ def _sc_x2(x):
         per = ", ".join("%s %s" % kv for kv in sorted((r.get("arms") or {}).items()))
         out.append("- %s: **%s** (%s)" % (k, r["outcome"], r["why"] if r.get("why") else per))
     out += ["- falsification: %s" % (x["falsify"] or "none"), ""]
+    if RESIDENT in arms:
+        out += [RESIDENT_NOTE, ""]
     return out
 
 
-def _sc_d(x):
+def _sc_d(x, pred):
     return _hand_table(x["arms"], "D")
 
 
-def _sc_cp(x):
+def _sc_cp(x, pred):
     q = x["q1"]
     return _hand_table(x["arms"], "Cp") + [
         "Q1 (SPEC §6.1): e24-resident's first fail labelled memory_host: predicted %s, measured %s: **%s**; the order "
@@ -559,7 +598,8 @@ def capacity_section(pred, meas):
                                  f(c["work_cores"], "%.3f"), conditions(spec)])
     return (["Calls/s: the window's completed calls ÷ the window; work-core-seconds per second: the library's CPU "
              "(cpu_ms ÷ run_ms per class) of their planned time ÷ the window; each the mean over the rung's seeds, "
-             "and at N* linear between the two rungs that bracket it.", ""] +
+             "and at N* linear between the two rungs that bracket it. A class the library does not have (build, "
+             "opaque, host_infra) counts 0 work, as in the E24 gap analysis.", ""] +
             table(["part", "arm", "at", "N", "calls/s", "work-core-seconds per second", "rule; clock; host"], rows))
 
 
@@ -613,12 +653,15 @@ def anchor_section(meas):
         return ["No all-core anchor calibration in the runs (%s)." % ANCHOR_BASELINE, ""]
     rows = [[r["part"], r["arm"], str(r["n"]), ",".join(map(str, r["seeds"])), "%s %s" % (r["own"], f(r["own_p95"],
             "%.3f")), "%s %s" % (r["anchor"], f(r["anchor_p95"], "%.3f"))] for r in a["rows"]]
-    rr = [[p, RESIDENT, fmt_range(x["own"], E24_A_LADDER), fmt_range(x["anchor"], E24_A_LADDER),
+    rr = [[p, RESIDENT, fmt_range(x["own"], ANCHOR_SETS[p]["ladder"]), fmt_range(x["anchor"], ANCHOR_SETS[p]["ladder"]),
            conditions(ANCHOR_SETS[p])] for p, x in a["ranges"].items()]
-    return (["Not sealed and not scored (SPEC §11). The anchor is an N = 1 calibration run while a busy loop holds "
-             "every other core busy, so its clock is the all-core clock, not maximum turbo. Re-judged on it, each "
-             "rung shows how much of the N_max is turbo headroom. Baseline: `%s`." % os.path.relpath(
-                 a["baseline"], meas["runs"]), ""] +
+    return (["Not sealed and not scored (SPEC §11). The anchor is a full-host, default-point, e24-resident N = 1 "
+             "calibration run while a busy loop holds every other core busy, so its clock is the all-core clock, not "
+             "maximum turbo. Re-judged on it, each rung shows how much of the N_max is turbo headroom. Baseline: "
+             "`%s`." % os.path.relpath(a["baseline"], meas["runs"]), "",
+             "Narrowed here (ruling 8, for the user to confirm): only e24-resident's rungs are re-judged, as the "
+             "chain's anchor stage calibrates e24-resident only; and D's rungs, taken on the capped host at the "
+             "midduty point, are judged against this full-host default-point anchor, as SPEC §11 writes it.", ""] +
             table(["set", "arm", "N", "seeds", "own calibration: reading p95", "anchor: reading p95"], rows) +
             table(["set", "arm", "N_max, own calibration", "N_max, anchor (information)",
                    "rule; clock; host (the anchor's clock: all-core)"], rr))

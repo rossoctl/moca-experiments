@@ -93,6 +93,13 @@ def test_report_states_resident_is_level_1(tmp_path, meas):
     assert n >= 5
     assert "lease level 1" in R.RESIDENT_NOTE and "killed after each command" in R.RESIDENT_NOTE
     assert md.count(R.RESIDENT_NOTE) >= n
+    # every scorecard block (### UNIT) whose figures name e24-resident carries the sentence too (X1, X2 among them)
+    blocks = re.split(r"^### ", sections(md)[R.SCORE_TITLE], flags=re.M)[1:]
+    named = [b.split("\n", 1)[0] for b in blocks if "e24-resident" in b]
+    assert {"X1", "X2", "M", "T1", "Cp"} <= set(named), named
+    for b in blocks:
+        if "e24-resident" in b:
+            assert R.RESIDENT_NOTE in b, b.split("\n", 1)[0]
 
 
 def test_every_n_max_carries_rule_clock_and_host(tmp_path, meas):
@@ -104,6 +111,15 @@ def test_every_n_max_carries_rule_clock_and_host(tmp_path, meas):
                 if re.search(r"\| (TA|TC|H|D|Cp) \|", line):
                     assert "rule §4.1" in line and re.search(r"clock (shipped|pinned)", line) and "host" in line, line
     assert "clock pinned 2.7 GHz, SMT off" in s[R.SEALED_TITLE]  # X1's SMT-off rows
+    # the scorecard's N_max figures: the hand-written tables and M's (first cell D, Cp, H or X1off)
+    rows = [x for x in s[R.SCORE_TITLE].splitlines() if re.match(r"\| (D|Cp|H|X1off) \|", x)]
+    assert len(rows) >= 10
+    for line in rows:
+        assert "rule §4.1" in line and re.search(r"clock (shipped|pinned)", line) and "host" in line, line
+    for unit in ("X1", "X2"):
+        block = re.split(r"^### ", s[R.SCORE_TITLE], flags=re.M)
+        b = [x for x in block if x.startswith(unit + "\n")][0]
+        assert "rule §4.1" in b and "host" in b, unit
     assert "capped host (mem=192G)" in s[R.SEALED_TITLE]  # D, Cp
 
 
@@ -155,6 +171,25 @@ def test_anchor_rejudge_is_information(tmp_path, meas):
             assert "anchor" not in body.lower() or h.startswith(R.INFO_PREFIX) or h == R.METHOD_TITLE, h
     heads = list(s)
     assert heads.index(R.ANCHOR_TITLE) > heads.index(R.SCORE_TITLE)
+
+
+def test_label_computed_when_no_failing_seed_carries_one(tmp_path):
+    """Ruling R27: C′'s resident 1280 reads fail on the session-cluster reading, but its E24 verdict holds (no seed
+    label): the label is E24's label.label on the rung's own seeds (MemAvailable 2 GiB: memory_host)."""
+    import shutil
+    runs = tmp_path / "runs"
+    shutil.copytree(os.path.join(RUNS, "lowduty-pin2700", "e24-resident"), runs / "lowduty-pin2700" / "e24-resident")
+    vp = runs / "lowduty-pin2700" / "e24-resident" / "N1280-cp" / "e24-verdict.json"
+    v = json.loads(vp.read_text())
+    v.update(holds=True, label=None)
+    v["rule"]["rules"]["tail_slowdown"] = True
+    vp.write_text(json.dumps(v))
+    m = R.measure(str(runs))["ladders"]["Cp"]["e24-resident"]
+    assert m["range"]["labelled"] == 1280 and m["readings"][1280]["e24"][0]["holds"] is True
+    assert m["label"] == "memory_host" and m["readings"][1280]["label_source"] == "label.py"
+    # no seed readable either: no label, which the scorers read as not tested (test_check_predictions)
+    (runs / "lowduty-pin2700" / "e24-resident" / "N1280-cp" / "record.json").unlink()
+    assert R.rung_label([str(runs / "lowduty-pin2700" / "e24-resident" / "N1280-cp")]) is None
 
 
 def test_public_text_and_figures(tmp_path, meas):
