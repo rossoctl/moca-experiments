@@ -17,11 +17,12 @@
   "inputs": "predicted active cores, planned calls/s"
  },
  "sharing": {
-  "g0": 0.15192105272291861,
-  "s": 3.8441418078528833,
-  "knee": 0.7438692847824769,
+  "g0": 0.12396153785828432,
+  "s": 1.3253812685065667,
+  "knee": 0.614044808418287,
   "rows": 26,
-  "rmse": 0.06453840531801608
+  "rmse": 0.059870038703692244,
+  "target": "worst_p95_s41"
  },
  "held_out": "rows with C-state residency (ts_*): the proxy check",
  "fit_data": {

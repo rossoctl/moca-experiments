@@ -36,11 +36,12 @@ def synthetic_rows():
         rows.append({"cell": "ABC"[k % 3], "arm": "e24-resident", "n": 100 + k, "seed": 1,
                      "planned_busy": busy, "planned_calls_s": calls, "calls_per_s": calls,
                      "core_occ_lo": occ - 0.01, "core_occ_hi": occ + 0.01, "busy_mhz": mhz,
-                     "worst_p95_rule4": None})
+                     "worst_p95_s41": None})
     for k, occ in enumerate([0.30, 0.38, 0.45, 0.52, 0.60, 0.66, 0.74, 0.78, 0.82, 0.86, 0.90]):
         rows.append({"cell": "Ap", "arm": "e24-sbx", "n": 200 + k, "seed": 1, "core_occ_lo": occ - 0.02,
                      "core_occ_hi": occ + 0.02, "busy_mhz": 2699, "calls_per_s": 5.0,
-                     "worst_p95_rule4": 1.0 + g_true(occ)})
+                     "worst_p95_s41": 1.0 + g_true(occ),
+                     "worst_p95_rule4": 1.0 + g_true(occ) + 0.3 * ((-1) ** k)})
     return rows
 
 
@@ -62,7 +63,7 @@ def test_fit_recovers_synthetic_parameters():
 
 def test_fit_ignores_rows_outside_its_cells():
     rows = synthetic_rows()
-    wild = dict(rows[0], cell="Ap", worst_p95_rule4=9.0, core_occ_lo=0.5, core_occ_hi=0.5)
+    wild = dict(rows[0], cell="Ap", worst_p95_s41=9.0, core_occ_lo=0.5, core_occ_hi=0.5)
     wild_abc = dict(rows[0], cell="T", busy_mhz=100.0)  # a cell M is not fitted on
     p = F.fit(rows + [wild_abc])
     assert p["clock"]["f1"] == pytest.approx(TRUE["f1"], rel=0.01)
@@ -75,7 +76,7 @@ def test_fit_holds_out_the_residency_rows():
     # rows that would wreck every part if fitted: a clock 900 MHz off, an occupancy and a tail far off the hinge
     held = [dict(rows[k], ts_c6_pct="40.0", busy_mhz=rows[k]["busy_mhz"] - 900.0, core_occ_lo=0.95,
                  core_occ_hi=0.97) for k in (1, 4, 7)]
-    held += [dict(rows[-3], ts_c6_pct="30.0", worst_p95_rule4=3.0)]
+    held += [dict(rows[-3], ts_c6_pct="30.0", worst_p95_s41=3.0)]
     p0, p = F.fit(rows), F.fit(rows + held)
     assert p["clock"]["rows"] == p0["clock"]["rows"] == 12 and p["sharing"]["rows"] == 11
     for part in ("occupancy", "clock", "sharing"):
@@ -121,6 +122,61 @@ def _orthogonal_residual(A, scale):
     return [scale * x / m for x in e]
 
 
+def test_fit_sharing_target_is_the_s41_reading():
+    """Review 5106278057: the sharing term is fitted on SPEC §4.1's pooled reading (worst_p95_s41), the one M's N* is
+    scored on, not E24's per-seed rule-4 tail. The synthetic A' rows put rule 4 0.3 off the hinge, alternating."""
+    p = F.fit(synthetic_rows())
+    assert p["sharing"]["target"] == "worst_p95_s41"
+    for k in ("g0", "s", "knee"):
+        assert p["sharing"][k] == pytest.approx(TRUE[k], rel=0.01), k
+    assert p["sharing"]["rmse"] < 1e-6
+
+
+def _load_analyze():
+    """e24-gap/analyze.py, loaded with sys.path and sys.modules put back after (it puts E24's analysis dir first)."""
+    import importlib.util
+    path, mods = list(sys.path), dict(sys.modules)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "e26_gap_analyze", os.path.join(HERE, "..", "e24-gap", "analyze.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = path
+        for k in set(sys.modules) - set(mods):
+            del sys.modules[k]
+        sys.modules.update(mods)
+    return mod
+
+
+def test_s41_column_pools_seeds_and_classes_under_100():
+    """worst_s41 pools the rung's seeds and puts a class under 100 pooled long calls in "pooled" (cluster.MIN_CLASS),
+    where rule 4 (per seed, classes >= 20) keeps it apart."""
+    A = _load_analyze()
+    # per seed 30 "vcs" and 30 "test" long calls; seed 1 has 4 vcs calls at 2.0
+    s1 = {"longs": [("vcs", 1.0, 0)] * 26 + [("vcs", 2.0, 0)] * 4 + [("test", 1.0, 0)] * 30}
+    s2 = {"longs": [("vcs", 1.0, 0)] * 30 + [("test", 1.0, 0)] * 30}
+    assert A.worst(A.rule.group_slowdowns([(c, s) for c, s, _ in s1["longs"]])) == 2.0  # rule 4: vcs alone
+    # pooled: vcs (60) and test (60) are under 100 and share "pooled": 120 calls, 4 at 2.0, p95 1.0 (vcs alone: 2.0)
+    assert A.worst_s41([s1, s2]) == 1.0
+    # a class at 100 pooled long calls is its own group: vcs 100 (6 at 2.0) reads 2.0, not "pooled"'s 1.0
+    big = {"longs": [("vcs", 1.0, 0)] * 94 + [("vcs", 2.0, 0)] * 6 + [("test", 1.0, 0)] * 30 + [("lint", 1.0, 0)] * 60}
+    assert A.worst_s41([big]) == 2.0
+
+
+def test_clock_points_s41_is_one_value_per_rung():
+    """clock_points.csv: worst_p95_s41 is the rung's (every counted seed of a rung reads the same), and A' resident
+    N320 is the gap tables' pooled 1.072 where rule 4 reads 1.192."""
+    rows = F.load_rows()
+    by = {}
+    for r in rows:
+        by.setdefault((r["cell"], r["arm"], r["n"], r["counted"]), set()).add(r["worst_p95_s41"])
+    assert all(len(v) == 1 and None not in v for v in by.values())
+    r320 = [r for r in rows if (r["cell"], r["arm"], r["n"]) == ("Ap", "e24-resident", 320)]
+    assert [round(r["worst_p95_s41"], 3) for r in r320] == [1.072]
+    assert [round(r["worst_p95_rule4"], 3) for r in r320] == [1.192]
+
+
 def test_hinge_needs_two_distinct_occupancies():
     with pytest.raises(ValueError, match="at least 2 distinct"):
         F.hinge([0.5, 0.5, 0.5], [0.1, 0.2, 0.3])
@@ -142,7 +198,7 @@ def params_true():
 
 
 MEASURED = {"busy_mhz", "host_cpu_pct", "core_occ_lo", "core_occ_hi", "psi_cpu_mean", "slice_cores", "calls_per_s",
-            "short_share", "worst_p95_rule4", "holds", "counted", "dir", "ts_src", "ts_busy_pct", "ts_bzy_mhz",
+            "short_share", "worst_p95_rule4", "worst_p95_s41", "holds", "counted", "dir", "ts_src", "ts_busy_pct", "ts_bzy_mhz",
             "ts_c1_pct", "ts_c1e_pct", "ts_c6_pct"}
 
 

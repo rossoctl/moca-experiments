@@ -22,19 +22,20 @@
    "inputs": "predicted active cores, planned calls/s"
   },
   "sharing": {
-   "g0": 0.15192105272291861,
-   "s": 3.8441418078528833,
-   "knee": 0.7438692847824769,
+   "g0": 0.12396153785828432,
+   "s": 1.3253812685065667,
+   "knee": 0.614044808418287,
    "rows": 26,
-   "rmse": 0.06453840531801608
+   "rmse": 0.059870038703692244,
+   "target": "worst_p95_s41"
   }
  },
  "limit": 1.25,
  "cells": {
   "Cp": {
    "resident-inf": {
-    "n_star": null,
-    "censored": ">=3072",
+    "n_star": 2896.025486111641,
+    "censored": null,
     "n_mem": 1709.5825471698113,
     "n_max": 1709.5825471698113,
     "range": [
@@ -52,10 +53,10 @@
     ]
    },
    "sbx": {
-    "n_star": 2995.076896548271,
+    "n_star": 2760.563757777214,
     "censored": null,
     "n_mem": 8995.322580645163,
-    "n_max": 2995.076896548271,
+    "n_max": 2760.563757777214,
     "range": [
      2560,
      3072
@@ -70,16 +71,16 @@
     ]
    },
    "lease": {
-    "n_star": null,
-    "censored": ">=3072",
+    "n_star": 2890.065937399864,
+    "censored": null,
     "n_mem": 4541.748120300751,
-    "n_max": null,
+    "n_max": 2890.065937399864,
     "range": [
-     3072,
+     2560,
      3072
     ],
     "below_ladder": false,
-    "label": null,
+    "label": "none",
     "planned_how": [
      "exact",
      "lowduty-pin2700 uses lowduty's planned inputs",
@@ -101,13 +102,13 @@
   },
   "H": {
    "host": {
-    "n_star": 180.16637548804283,
+    "n_star": 231.2416069805622,
     "censored": null,
     "n_mem": null,
-    "n_max": 180.16637548804283,
+    "n_max": 231.2416069805622,
     "range": [
-     160,
-     192
+     224,
+     256
     ],
     "below_ladder": false,
     "label": "none",
@@ -125,13 +126,13 @@
  "in_sample_e24": {
   "A": {
    "e24-resident": {
-    "n_star": 180.16637540608644,
+    "n_star": 231.24160705506802,
     "censored": null,
     "n_mem": 4018.848,
-    "n_max": 180.16637540608644,
+    "n_max": 231.24160705506802,
     "range": [
-     128,
-     192
+     192,
+     256
     ],
     "below_ladder": false,
     "label": "none",
@@ -140,13 +141,13 @@
     ]
    },
    "e24-sbx": {
-    "n_star": 178.92908208817244,
+    "n_star": 229.65159653127193,
     "censored": null,
     "n_mem": 17943.190476190477,
-    "n_max": 178.92908208817244,
+    "n_max": 229.65159653127193,
     "range": [
-     128,
-     192
+     192,
+     256
     ],
     "below_ladder": false,
     "label": "none",
@@ -155,13 +156,13 @@
     ]
    },
    "e24-lease": {
-    "n_star": 180.13899639993906,
+    "n_star": 231.20642288029194,
     "censored": null,
     "n_mem": 6106.43435980551,
-    "n_max": 180.13899639993906,
+    "n_max": 231.20642288029194,
     "range": [
-     128,
-     192
+     192,
+     256
     ],
     "below_ladder": false,
     "label": "none",
@@ -172,13 +173,13 @@
   },
   "B": {
    "e24-resident": {
-    "n_star": 180.16637540608644,
+    "n_star": 231.24160705506802,
     "censored": null,
     "n_mem": 1932.968,
-    "n_max": 180.16637540608644,
+    "n_max": 231.24160705506802,
     "range": [
-     128,
-     192
+     192,
+     256
     ],
     "below_ladder": false,
     "label": "none",
@@ -189,13 +190,13 @@
   },
   "C": {
    "e24-resident": {
-    "n_star": 602.1790848374367,
+    "n_star": 773.558121740818,
     "censored": null,
     "n_mem": 1709.5825471698113,
-    "n_max": 602.1790848374367,
+    "n_max": 773.558121740818,
     "range": [
-     512,
-     768
+     768,
+     1024
     ],
     "below_ladder": false,
     "label": "none",
@@ -207,10 +208,10 @@
     ]
    },
    "e24-sbx": {
-    "n_star": 590.8276825845242,
+    "n_star": 758.9707581400871,
     "censored": null,
     "n_mem": 8995.322580645163,
-    "n_max": 590.8276825845242,
+    "n_max": 758.9707581400871,
     "range": [
      512,
      768
@@ -224,13 +225,13 @@
     ]
    },
    "e24-lease": {
-    "n_star": 601.6932789683342,
+    "n_star": 772.9338268637657,
     "censored": null,
     "n_mem": 4541.748120300751,
-    "n_max": 601.6932789683342,
+    "n_max": 772.9338268637657,
     "range": [
-     512,
-     768
+     768,
+     1024
     ],
     "below_ladder": false,
     "label": "none",
@@ -243,48 +244,48 @@
   },
   "Ap": {
    "e24-resident": {
-    "n_star": 470.66380259394646,
+    "n_star": 433.8110440671444,
     "censored": null,
     "n_mem": 4018.848,
-    "n_max": 470.66380259394646,
+    "n_max": 433.8110440671444,
     "range": [
-     448,
-     512
+     384,
+     448
     ],
     "below_ladder": false,
-    "label": "cpu",
+    "label": "none",
     "planned_how": [
      "exact",
      "pin2700 uses default's planned inputs"
     ]
    },
    "e24-sbx": {
-    "n_star": 466.508921533823,
+    "n_star": 429.98148879408836,
     "censored": null,
     "n_mem": 17943.190476190477,
-    "n_max": 466.508921533823,
+    "n_max": 429.98148879408836,
     "range": [
-     448,
-     512
+     384,
+     448
     ],
     "below_ladder": false,
-    "label": "cpu",
+    "label": "none",
     "planned_how": [
      "exact",
      "pin2700 uses default's planned inputs"
     ]
    },
    "e24-lease": {
-    "n_star": 470.57168808579445,
+    "n_star": 433.726142257452,
     "censored": null,
     "n_mem": 6106.43435980551,
-    "n_max": 470.57168808579445,
+    "n_max": 433.726142257452,
     "range": [
-     448,
-     512
+     384,
+     448
     ],
     "below_ladder": false,
-    "label": "cpu",
+    "label": "none",
     "planned_how": [
      "exact",
      "pin2700 uses default's planned inputs"

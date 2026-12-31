@@ -106,7 +106,13 @@ warm-up comes from its committed `params.json`.
 
   It never uses a rung's measured calls/s or occupancy. `test_fit_clock_uses_the_planned_inputs` checks this. It was
   mutation-checked: with the measured calls/s swapped in, it failed.
-- **Sharing:** cell A′, 26 rows. The target is the worst-group p95 − 1 against the measured occupancy. The knee comes
+- **Sharing:** cell A′, 26 rows. The target is the worst-group p95 − 1 against the measured occupancy. The p95 is
+  `worst_p95_s41`, SPEC §4.1's reading, the one M's N\* is scored on: each rung's seeds pooled, and classes with
+  fewer than 100 pooled long calls pooled (`cluster.worst_p95`, written by `../e24-gap/analyze.py`). Every seed row of
+  a rung carries its rung's value. E24's per-seed rule-4 tail (`worst_p95_rule4`, classes of 20 or more) reads up to
+  0.12 higher on these rows (resident N320: 1.192 against 1.072) and is kept as information only.
+  `test_fit_sharing_target_is_the_s41_reading` and `test_s41_column_pools_seeds_and_classes_under_100` check this.
+  Both were mutation-checked: with the fit back on rule 4, or the column grouped at 20, they failed. The knee comes
   from a grid over the measured occupancies, refined by golden section. With fewer than 2 distinct occupancies the
   fit raises an error.
 
@@ -116,7 +122,7 @@ warm-up comes from its committed `params.json`.
 |---|---|---|---|
 | occupancy | a = 1.0473, b = −0.2829 | 38 | rmse 1.55 cores |
 | clock | f1 = 3860 MHz, c = 16.81 MHz/core, d = 17.24 MHz per planned call/s | 38 | rmse 52 MHz (fitted rows −123 to +102) |
-| sharing | g0 = 0.1519, s = 3.844, knee = 0.7439 | 26 | rmse 0.065 |
+| sharing | g0 = 0.1240, s = 1.325, knee = 0.6140 | 26 | rmse 0.060 |
 
 f1 = 3860 MHz is against E24's measured N = 1 busy clock of 3763 MHz. The model uses its own f(1), which is about
 3858 MHz.
@@ -126,13 +132,13 @@ from planned inputs exactly as `predict` computes them, beside the measured valu
 
 | rung | occ (meas) | calls/s meas / planned | C1 % | C1E % | C6 % | MHz meas | MHz M | residual | p95 meas | p95 M |
 |---|---|---|---|---|---|---|---|---|---|---|
-| A resident N256-info | 0.44 | 5.61 / 6.12 | 0.01 | 4.89 | 72.3 | 3419 | 3380 | +39 | 1.226 | 1.315 |
-| A resident N320-info | 0.64 | 6.63 / 7.65 | 0.01 | 6.00 | 60.7 | 3268 | 3260 | +8 | 1.328 | 1.363 |
-| A resident N384-info | 0.70 | 8.67 / 9.18 | 0.01 | 6.63 | 56.8 | 3221 | 3140 | +81 | 1.391 | 1.416 |
-| A resident N448-info | 0.82 | 10.59 / 10.71 | 0.01 | 7.57 | 46.9 | 3192 | 3020 | +172 | 1.973 | 1.811 |
-| A resident N512-info | 0.95 | 11.52 / 12.24 | 0.01 | 6.23 | 28.9 | 3132 | 2900 | +232 | 2.647 | 2.480 |
-| B resident N256-pwr | 0.47 | 5.31 / 6.12 | 31.1 | – | 20.4 | 3400 | 3380 | +20 | 1.243 | 1.315 |
-| C sbx N1024-pwr | 0.25 | 16.18 / 18.19 | 49.2 | – | 23.5 | 3427 | 3334 | +93 | 1.279 | 1.333 |
+| A resident N256-info | 0.44 | 5.61 / 6.12 | 0.01 | 4.89 | 72.3 | 3419 | 3380 | +39 | 1.226 | 1.283 |
+| A resident N320-info | 0.64 | 6.63 / 7.65 | 0.01 | 6.00 | 60.7 | 3268 | 3260 | +8 | 1.328 | 1.330 |
+| A resident N384-info | 0.70 | 8.67 / 9.18 | 0.01 | 6.63 | 56.8 | 3221 | 3140 | +81 | 1.391 | 1.516 |
+| A resident N448-info | 0.82 | 10.59 / 10.71 | 0.01 | 7.57 | 46.9 | 3192 | 3020 | +172 | 1.973 | 1.773 |
+| A resident N512-info | 0.95 | 11.52 / 12.24 | 0.01 | 6.23 | 28.9 | 3132 | 2900 | +232 | 2.647 | 2.051 |
+| B resident N256-pwr | 0.47 | 5.31 / 6.12 | 31.1 | – | 20.4 | 3400 | 3380 | +20 | 1.243 | 1.283 |
+| C sbx N1024-pwr | 0.25 | 16.18 / 18.19 | 49.2 | – | 23.5 | 3427 | 3334 | +93 | 1.268 | 1.301 |
 
 **Reading: the clock term fails out of sample above an occupancy of about 0.7.**
 
@@ -142,7 +148,8 @@ from planned inputs exactly as `predict` computes them, beside the measured valu
   keeps falling.
 - At C's high call rate (16 calls/s) the residual is +93 MHz, with 49% of the time in C1. That is a shallow-state
   share calls/s cannot see.
-- On p95 the held-out rows read 0.03–0.09 high below the knee, and 0.16–0.17 low above it.
+- On p95 (measured on SPEC §4.1's reading) the held-out rows read 0.00–0.13 high at occupancies of 0.70 and below,
+  and 0.20 and 0.60 low at 0.82 and 0.95.
 
 So M's clock term is pessimistic at the boundaries E24 measured. It errs most where the cores fill. SPEC §12 says
 M's clock term rests on this proxy, and that E26's own residency captures allow an M2 refit.
@@ -176,37 +183,38 @@ bootstrap.
 
 | cell | arm | M's N\* | M's range | M's label | E24 N_max | in range | E24 pooled N\* (interval) |
 |---|---|---|---|---|---|---|---|
-| A | resident | 180 | [128, 192] | none | 192 | yes | 242 (201 – >256) |
-| A | sbx | 179 | [128, 192] | none | 192 | yes | 230 (193–242) |
-| A | lease | 180 | [128, 192] | none | 192 | yes | 244 (220 – >256) |
-| B | resident | 180 | [128, 192] | none | 256 | **no, M one rung low** | 274 (222–289) |
-| C | resident | 602 | [512, 768] | none | 768 | yes | 863 (<768 – 919) |
-| C | sbx | 591 | [512, 768] | none | 768 | yes | 837 (<768 – 937) |
-| C | lease | 602 | [512, 768] | none | 512 (pooled 768) | yes | 879 (744–921) |
-| A′ | resident | 471 | [448, 512] | cpu | 448 | yes | 483 (406–494) |
-| A′ | sbx | 467 | [448, 512] | cpu | 448 | yes | 470 (463–483) |
-| A′ | lease | 471 | [448, 512] | cpu | 448 | yes | 499 (480–512) |
+| A | resident | 231 | [192, 256] | none | 192 | yes | 242 (201 – >256) |
+| A | sbx | 230 | [192, 256] | none | 192 | yes | 230 (193–242) |
+| A | lease | 231 | [192, 256] | none | 192 | yes | 244 (220 – >256) |
+| B | resident | 231 | [192, 256] | none | 256 | yes | 274 (222–289) |
+| C | resident | 774 | [768, 1024] | none | 768 | yes | 863 (<768 – 919) |
+| C | sbx | 759 | [512, 768] | none | 768 | yes | 837 (<768 – 937) |
+| C | lease | 773 | [768, 1024] | none | 512 (pooled 768) | **no on 512, M one rung high; yes on the pooled 768** | 879 (744–921) |
+| A′ | resident | 434 | [384, 448] | none | 448 | yes | 483 (406–494) |
+| A′ | sbx | 430 | [384, 448] | none | 448 | yes | 470 (463–483) |
+| A′ | lease | 434 | [384, 448] | none | 448 | yes | 499 (480–512) |
 
-Against the pooled N\*, M is low at shipped clocks:
+Against the pooled N\*, M is low in every cell:
 
-- 22–26% low in A;
-- 34% low in B;
-- 29–32% low in C;
-- 1–6% low in A′ (pinned, no clock term).
+- 0–5% low in A;
+- 16% low in B;
+- 9–12% low in C;
+- 9–13% low in A′ (pinned, no clock term).
 
-The low bias at shipped clocks is the clock term's: its slope is fitted without the high-occupancy rungs, and the
-check above shows it under-predicts the clock. M labels A′ `cpu` because it over-predicts A′'s occupancy (see the
-seal questions). E24 labelled A′'s fails `none`.
+At shipped clocks the low bias is mostly the clock term's: its slope is fitted without the high-occupancy rungs, and
+the check above shows it under-predicts the clock. In A′, where there is no clock term, the bias comes from the
+occupancy term (it over-predicts A′'s active cores, see the seal questions) together with the sharing term's lower
+knee (0.61). M labels every in-sample cell `none`, as E24 labelled A′'s fails.
 
 ## Current predictions for E26 (unsealed, `predictions-M.json`)
 
 | cell | arm | N\* | N_mem | range | label |
 |---|---|---|---|---|---|
-| C′ | resident-inf | >=3072 | 1710 | [1536, 1792] | memory_host |
-| C′ | sbx | 2995 | 8995 | [2560, 3072] | none |
-| C′ | lease | >=3072 | 4542 | [3072, 3072] | None (no fail on the ladder) |
+| C′ | resident-inf | 2896 | 1710 | [1536, 1792] | memory_host |
+| C′ | sbx | 2761 | 8995 | [2560, 3072] | none |
+| C′ | lease | 2890 | 4542 | [2560, 3072] | none |
 | D | all three | pending | | | needs `midduty`'s planned inputs (bring-up) |
-| H | host | 180 | – | [160, 192] | none |
+| H | host | 231 | – | [224, 256] | none |
 
 ## Before the seal
 
@@ -231,17 +239,17 @@ After those runs, refit (`fit.py`), regenerate (`predict.py`), and re-check the 
    calls-to-work ratio, b absorbs the difference. This may not transfer to D's duty. Candidates:
    - b fixed at 0;
    - a per-point scale on the work share.
-2. **The occupancy term does not transfer to the pin, and A′ reads `cpu`.**
+2. **The occupancy term does not transfer to the pin, and biases A′ low.**
    - On A′, M over-predicts active cores by up to 10 at N ≥ 320, mostly on seed 1 (5–10 cores high; seeds 2 and 3
      are within −4 to +3). Part of this is the `same_as` planned figures; part is that loaded shipped-clock windows
      run hotter than the pin.
-   - This makes A′'s predicted knee come early and its label `cpu` (E24: `none`). For C′ it biases sbx's and lease's
-     N\* low.
+   - This makes A′'s predicted occupancy pass the knee early, and biases A′'s N\* (9–13% low) and C′'s sbx and
+     lease N\* low.
    - Candidate: fit the occupancy term on A′ too, with a pin term, once `pin2700`'s real planned inputs exist.
 3. **The clock term above an occupancy of 0.7** (the C-state check). A saturating clock term, or M2's refit on E26's
    residency captures, are the candidates.
-4. **The sharing intercept g0 = 0.152 is A′'s pooled flat level.** It sits above cell C's base (about 0.13). The
-   brief's consumer "E24's per-class N = 1 spread from the calibrations" is not a separate input here: g0 carries
+4. **The sharing intercept g0 = 0.124 is the level of A′'s rows below the knee (occupancy 0.61), on SPEC §4.1's
+   pooled reading.** It is about cell C's base (about 0.13). The brief's consumer "E24's per-class N = 1 spread from the calibrations" is not a separate input here: g0 carries
    the base tail. Candidate: a per-arm base from each arm's N = 1 long-call p95 (A′: resident 1.010, sbx 1.070,
    lease 1.056).
 5. **Unmodelled:**
