@@ -9,8 +9,8 @@
 # Stages, in SPEC §8's order (the cap and the uncap between them are manual steps: this chain never reboots and never
 # runs cap.sh apply or undo):
 #   bringup   full    the checks of SPEC §8 step 1, each a step: E24's binaries against E24's bring-up record
-#                     ($E24_OUT/binaries.sha256, chainlib.py sha-check); the kernel hold (apt-mark showhold lists a
-#                     linux- package); the volume (df -P of /srv/e15); the midduty extraction (extract/midduty.sh,
+#                     ($E24_OUT/binaries.sha256, chainlib.py sha-check); the kernel hold (GRUB's default entry in
+#                     /boot/grub/grub.cfg names the running kernel, E24's 98-e24-kernel-hold.cfg); the volume (df -P of /srv/e15); the midduty extraction (extract/midduty.sh,
 #                     once, before setup.sh, whose step 8d records the corpus); setup.sh (E26=1: the netns, the host
 #                     arm's pieces); the overlay module's index parameter (recorded); the host wrapper's live tests
 #                     (tests/host.test.sh as root, its live kill check run, not skipped); the per-Exec `unshare -m`
@@ -108,7 +108,7 @@
 # failed bring-up check, 2 refused or usage, 4 halted, 6 refused: an unsealed part.
 # Test hooks: E26_RUNG E26_BASELINE E26_CLASSPROBE E26_SETUP E26_JUDGE E26_VERDICT E26_HOSTCHECK E26_SMT E26_CSTATES
 # E26_CSTATE E26_C1E E26_TURBO E26_CAP E26_CLOCK E26_MEASURED_DELTA E26_SLICE_STOP E26_STRESS_NG E26_TASKSET E26_MIDDUTY
-# E26_APT_MARK E26_DF E26_HOST_LIVE_TEST E26_NSCOST E26_CHRT E26_CHECK_PREDICTIONS replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
+# E26_GRUB_DEFAULT E26_DF E26_HOST_LIVE_TEST E26_NSCOST E26_CHRT E26_CHECK_PREDICTIONS replace the commands (command lines); E26_OUT E26_E24_OUT E26_BIN E26_RUNS
 # E26_PREDICTIONS E26_ROOT E24_PROC E24_SYS E24_MANIFEST E24_STATE_DIR the paths.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -128,7 +128,13 @@ SYS=${E24_SYS:-/sys}
 PRED=${E26_PREDICTIONS:-$HERE/../predictions.json}
 MANIFEST=${E24_MANIFEST:-${E15_MANIFEST:-$HOME/e15-manifest.md}}
 SDIR=${E24_STATE_DIR:-$(dirname "$MANIFEST")}
-RUNG=${E26_RUNG:-bash $SRC/e15/rig/rung.sh}
+# Every rung goes through E24's rung-grace.sh: rung.sh, then E15's grace-end re-run (E15 metal ruling 2026-11-06, E24
+# SPEC §4.1, kept by E26 SPEC §4.1): a record that failed only on grace-end cuts is re-run once at E15_GRACE_S=900, and
+# the re-run counts (N<n>-<tag> becomes a symlink to N<n>-<tag>-g900; the first is kept as -g300). TA's N=192 seed 9
+# (2027-01-01) failed only on such cuts and halted because the chain had called rung.sh directly.
+# rung-k.sh wraps rung-grace.sh with E15 ladder.sh's unseeded rule (a record with unseeded sessions is re-run once
+# with K doubled; TA's e24-sbx N=192 seed 9, 2027-01-01).
+RUNG=${E26_RUNG:-bash $HERE/rung-k.sh}
 BASELINE=${E26_BASELINE:-bash $SRC/e15/rig/baseline.sh}
 CLASSPROBE=${E26_CLASSPROBE:-bash $SRC/e15/rig/classprobe.sh}
 SETUP=${E26_SETUP:-bash $SRC/e15/rig/setup.sh}
@@ -149,7 +155,8 @@ TASKSET=${E26_TASKSET:-taskset}
 CHRT=${E26_CHRT:-chrt}
 CHECKP=${E26_CHECK_PREDICTIONS:-python3 $HERE/../analysis/check_predictions.py}
 MIDDUTY=${E26_MIDDUTY:-bash $HERE/../extract/midduty.sh}
-APT_MARK=${E26_APT_MARK:-apt-mark}
+GRUB_DEFAULT=${E26_GRUB_DEFAULT:-}
+KERNEL=${E26_KERNEL:-$(uname -r)}
 DF=${E26_DF:-df -P}
 PINCHECK=${E26_PINCHECK:-} # rung.sh's own pin check (lib.sh e15_pin_bad) for the X1 dry run (ruling R24); see pincheck
 # the host arm's per-Exec unshare -m cost with 500 overlays mounted (nscost.sh, as root; review 5106278067's follow-up)
@@ -512,6 +519,14 @@ run_rung() {
   res=$($C26 verdict "$dir" 2>&1) || rig_error "$who" "$(tail -1 <<<"$res")"
   holds=${res% *} label=${res#* }
   say "$who DONE $(utc) holds=$holds label=$label"
+  # A record that does not count (its footprint-drift repeat is due: verdict.py's R13) is not judged on its label: the
+  # repeat's record is (TA's N=192 seed 9, 2027-01-01, halted here on a record that did not count).
+  local counts
+  counts=$($C26 counts "$dir" 2>&1) || rig_error "$who" "$(tail -1 <<<"$counts")"
+  if [ "$counts" != yes ]; then
+    say "$who not counted ($counts): verdict.py asks for its repeat"
+    return 0
+  fi
   if [ "$holds" = false ] && [ "$label" = none ] && [ "$MEASURED" = 1 ]; then
     local ack=$OUT/none-ack-$STAGE-$arm
     [ -e "$ack" ] || halt "$arm" 4 "none N=$n seed=$seed: no host resource ran out (to go on past later ones, write the reason to $ack)"
@@ -692,12 +707,20 @@ resident_wu() { if [ "$1" = e24-resident ]; then echo 7200; else echo 3600; fi; 
 
 # --- bring-up checks ----------------------------------------------------------------------------------------------
 # shellcheck disable=SC2329 # the bring-up checks run through step "$@"
+# kernel_hold: E24 holds the kernel through GRUB's default (/etc/default/grub.d/98-e24-kernel-hold.cfg, E24's manifest
+# 2026-12-24), not an apt hold: unattended-upgrades installs newer kernels, which are never booted. So the check is that
+# the default entry grub.cfg boots names the running kernel, so the cap reboot comes back on it (SPEC §12).
+# shellcheck disable=SC2329
+grub_default() {
+  if [ -n "$GRUB_DEFAULT" ]; then $GRUB_DEFAULT; else sudo -n grep -m1 -E '^[[:space:]]*set default="[^$]' /boot/grub/grub.cfg; fi
+}
+# shellcheck disable=SC2329
 kernel_hold() {
-  local h
-  h=$($APT_MARK showhold) || return 1
-  echo "$h"
-  grep -q '^linux-' <<<"$h" || {
-    echo "chain.sh: no linux- package held (apt-mark showhold): the kernel hold is off"
+  local d
+  d=$(grub_default) || return 1
+  echo "$d"
+  grep -qF "gnulinux-$KERNEL-" <<<"$d" || {
+    echo "chain.sh: GRUB's default entry does not name the running kernel $KERNEL: the kernel hold is off"
     return 1
   }
 }

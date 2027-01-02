@@ -10,8 +10,10 @@ E24's chainlib.py (sealed, start, sha-write, sha-check, cal-dirs) is used as it 
   python3 chain26.py n1check --baseline BASELINE_JSON --pred PRED --point POINT --arm ARM --out OUT [--info] DIR...
       -> SPEC §6.5's N = 1 check rung: per class with at least MIN_CLASS_CALLS (20) in-window ok calls pooled over the
          probe DIRs, the median added latency (E15's holds.py) against BASELINE_JSON's class_medians; beyond when the
-         difference exceeds PRED's n1_thresholds[POINT][ARM][class] (ms: the largest difference between E24's
-         calibration seeds 1-5 for that class, committed with the seal). OUT gets every class's numbers. Exit 0 every
+         difference exceeds PRED's n1_thresholds[POINT][ARM][class] (ms: min(1000, max(50, 3 x B_class)), B_class
+         the class's N = 1 jitter in the live calibration's probe runs, the user's rulings of 2026-12-31; committed
+         with the seal,
+         analysis/make_thresholds.py). OUT gets every class's numbers. Exit 0 every
          class within, 1 a class beyond (each printed), 3 a rig error: no such probe call, no threshold table for
          POINT/ARM, a class with no threshold or no baseline median (OUT's "missing"). A class with fewer
          than 20 ok calls is not judged: OUT lists it under "unjudged" with its count. --info (X2's deep and
@@ -86,7 +88,23 @@ def cmd_verdict(d):
         rig_error("%s: no e24-verdict.json (%s)" % (d, e))
     if v.get("rig_error"):
         rig_error("%s: %s" % (d, v["rig_error"]))
-    print(json.dumps(v.get("holds")), v.get("label") or "-")
+    lab = v.get("label")
+    if isinstance(lab, dict):  # E24's judge writes a failing rung's label as {"label": ..., "evidence": {...}}
+        lab = lab.get("label")
+    print(json.dumps(v.get("holds")), lab or "-")
+
+
+def cmd_counts(d):
+    """Whether RUNG_DIR's record counts: "yes", or "no: drift repeat" when verdict.py's R13 drift rule will ask for its
+    footprint-drift repeat (repeat_required on a first run below the age check's warm-up). A record that does not count
+    is not judged on its label: verdict.py next asks for the repeat, and the repeat's record is the one that counts."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "analysis"))
+    import verdict as V
+    name = os.path.basename(os.path.normpath(d))
+    if "-repeat" not in name and V._needs_drift(d):
+        print("no: drift repeat")
+    else:
+        print("yes")
 
 
 def _probe_calls(dirs):
@@ -221,7 +239,7 @@ def cmd_pinned(sys_root, khz):
 
 
 if __name__ == "__main__":
-    cmds = ("act", "verdict", "n1check", "manip", "policies", "pinned")
+    cmds = ("act", "verdict", "counts", "n1check", "manip", "policies", "pinned")
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit("usage: chain26.py %s ..." % "|".join(cmds))
     c, rest = sys.argv[1], sys.argv[2:]
@@ -229,6 +247,8 @@ if __name__ == "__main__":
         cmd_act(*rest)
     elif c == "verdict":
         cmd_verdict(*rest)
+    elif c == "counts":
+        cmd_counts(*rest)
     elif c == "n1check":
         cmd_n1check(rest)
     elif c == "manip":
